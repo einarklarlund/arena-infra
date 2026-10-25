@@ -76,6 +76,29 @@ test('end-of-candidates from one direction alone does not sweep the session', as
     });
 });
 
+test("both peers' end-of-candidates arriving ahead of the answer does not sweep the session", async () => {
+    await withServer(async (server) => {
+        const { host, client, sessionToken, hostPlayerID, connectionId } =
+            await establishOfferedAttempt(server);
+
+        // The race that dropped answers: the client's marker beats its own answer.
+        host.send(buildTrickle(OP.trickleToClient, sessionToken, ''));
+        await client.next();
+        client.send(buildTrickle(OP.trickleToHost, sessionToken, ''));
+        await host.next();
+
+        await delay(100);
+        assert.equal(liveSessionCount(server), 1);
+
+        client.send(buildAnswer(hostPlayerID, sessionToken, 'answer-sdp'));
+        assert.equal(parseAnswerToHost(await host.next()).connectionId, connectionId);
+
+        // With the answer through, nothing is left to route.
+        await delay(100);
+        assert.equal(liveSessionCount(server), 0);
+    });
+});
+
 test("a session is swept when its client's socket closes", async () => {
     await withServer(async (server) => {
         const { client } = await establishOfferedAttempt(server);

@@ -31,7 +31,7 @@ const playerID = {}; //uniqueID - player
 const rooms = {}; //room key - host ws
 
 // Signaling sessions - see docs/adr/0001 and the CONTEXT.md glossary.
-const sessions = {}; //session token - { hostPlayerID, clientPlayerID, connectionId, createdAt, hostDoneGathering, clientDoneGathering }
+const sessions = {}; //session token - { hostPlayerID, clientPlayerID, connectionId, createdAt, answerRelayed, hostDoneGathering, clientDoneGathering }
 
 const createRoom = 0x01; //responded to directly with the room code
 const attemptToJoinRoom = 0x02; //responded to directly if join code is valid and if host has been notified
@@ -237,6 +237,9 @@ const app = uWS.App().ws('/Signal', {
 
                 sendData(playerID[sendAnswer_session.hostPlayerID], responseBuffer);
 
+                sendAnswer_session.answerRelayed = true;
+                sweepIfConcluded(sendAnswer_token, sendAnswer_session);
+
                 break;
 
             case trickleToClient: // A host's candidate, bound for its session's client
@@ -381,6 +384,7 @@ function mintSession(hostPlayerID, clientPlayerID) {
         clientPlayerID: clientPlayerID,
         connectionId: undefined, // the host assigns it, at offer time
         createdAt: Date.now(),
+        answerRelayed: false,
         hostDoneGathering: false,
         clientDoneGathering: false,
     };
@@ -489,14 +493,23 @@ function relayCandidate(ws, messageData, direction) {
 
     sendData(playerID[session[role.recipient]], responseBuffer);
 
-    // An empty candidate is end-of-candidates. Once both peers have sent theirs
-    // the attempt has concluded gathering and the route is no longer needed.
+    // An empty candidate is end-of-candidates.
     if (candidateData.length === 0) {
         session[role.doneGathering] = true;
+        sweepIfConcluded(token, session);
+    }
+}
 
-        if (session.hostDoneGathering && session.clientDoneGathering) {
-            sweepSession(token, 'both peers finished gathering');
-        }
+/**
+ * The relay's stand-in for establish-or-fail, which it cannot observe: nothing
+ * more will be routed once the answer is through and both peers have sent
+ * end-of-candidates. Neither alone is enough. End-of-candidates says only that
+ * a peer has no more candidates (RFC 8838 §13) - not that the offer/answer
+ * exchange is done - and a peer's marker can reach us ahead of its own answer.
+ */
+function sweepIfConcluded(token, session) {
+    if (session.answerRelayed && session.hostDoneGathering && session.clientDoneGathering) {
+        sweepSession(token, 'answer relayed and both peers finished gathering');
     }
 }
 
