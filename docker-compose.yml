@@ -90,6 +90,7 @@ services:
       - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080}
       - TELEMETRY_DIR=/data/telemetry
       - TELEMETRY_MAX_FILES=50
+      - TELEMETRY_ADMIN_TOKEN=${TELEMETRY_ADMIN_TOKEN:-}
     volumes:
       - arena-telemetry:/data/telemetry
     healthcheck:
