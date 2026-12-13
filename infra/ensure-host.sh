@@ -214,7 +214,27 @@ EOF
 
 ensure_ssh_hardening
 
-# 8. Apply only what changed
+# 8. Enforce automatic OS security updates and periodic apt cache cleanup.
+ensure_unattended_upgrades() {
+    if ! dpkg -s unattended-upgrades >/dev/null 2>&1; then
+        echo "[ensure-host] Installing unattended-upgrades"
+        $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+        $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends unattended-upgrades
+    fi
+
+    if write_if_changed "/etc/apt/apt.conf.d/20auto-upgrades" <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
+EOF
+    then
+        echo "[ensure-host] Enabled automatic security upgrades"
+    fi
+}
+
+ensure_unattended_upgrades
+
+# 9. Apply only what changed
 if [ "$JOURNALD_CHANGED" -eq 1 ]; then
     $SUDO systemctl restart systemd-journald
     $SUDO journalctl --vacuum-size=200M
