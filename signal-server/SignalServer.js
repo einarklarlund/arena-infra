@@ -40,6 +40,8 @@ const sessions = {}; //session token - { hostPlayerID, clientPlayerID, connectio
 
 const diagStore = createDiagnosticsStore({
     maxTraces: parseInt(process.env.DIAG_MAX_TRACES, 10) || 200,
+    diagDir: process.env.DIAG_DIR || null,
+    maxFiles: parseInt(process.env.DIAG_MAX_FILES, 10) || 50,
 });
 
 const createRoom = 0x01; //responded to directly with the room code
@@ -51,6 +53,7 @@ const receivedAnswerFromClient = 0x05; //client has received the offer, has star
 const ping = 0x07; //simple manual ping
 const trickleToClient = 0x08; //host's candidate for the client of the named session
 const trickleToHost = 0x09; //client's candidate for the host of the named session
+const reportDiagnostics = 0x0A; //peer's diagnostic JSON snapshot for the named session
 
 
 
@@ -66,6 +69,7 @@ const app = uWS.App().get('/health', (res) => {
 }).ws('/Signal', {
 
     idleTimeout: IdleTimeout,
+    maxPayloadLength: 64 * 1024,
     sendPingsAutomatically: false,
 
     upgrade: (res, req, context) => {
@@ -277,6 +281,10 @@ const app = uWS.App().get('/health', (res) => {
 
             case trickleToHost: // A client's candidate, bound for its session's host
                 relayCandidate(ws, messageData, trickleToHost);
+                break;
+
+            case reportDiagnostics: // A peer's WebRTC diagnostic report for a session
+                handleDiagnosticsReport(ws, messageData);
                 break;
 
             case ping:
@@ -536,6 +544,20 @@ function relayCandidate(ws, messageData, direction) {
     if (candidateData.length === 0) {
         session[role.doneGathering] = true;
         sweepIfConcluded(token, session);
+    }
+}
+
+function handleDiagnosticsReport(ws, messageData) {
+    if (messageData.length < 2) return;
+    const tokenField = readLengthPrefixed(messageData, 1);
+    const token = tokenField.value;
+    const payload = messageData.slice(tokenField.offset);
+
+    const result = diagStore.attachPeerReport(token, ws.playerID, payload);
+    if (result.ok) {
+        console.log(`Diagnostics report stored for session ${token} (${result.role}, ${payload.length} bytes).`);
+    } else {
+        console.log(`Diagnostics report for session ${token} from player ${ws.playerID} rejected (${result.reason}).`);
     }
 }
 

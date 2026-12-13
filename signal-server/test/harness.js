@@ -26,6 +26,7 @@ const OP = {
     ping: 0x07,
     trickleToClient: 0x08,
     trickleToHost: 0x09,
+    reportDiagnostics: 0x0A,
 };
 
 const DEFAULT_TIMEOUT_MS = 3000;
@@ -267,6 +268,15 @@ function buildTrickle(opcode, sessionToken, candidate) {
     ]);
 }
 
+function buildDiagReport(sessionToken, payload) {
+    const body = typeof payload === 'string' ? payload : JSON.stringify(payload);
+    return Buffer.concat([
+        Buffer.from([OP.reportDiagnostics]),
+        lengthPrefixed(sessionToken),
+        Buffer.from(body, 'utf-8'),
+    ]);
+}
+
 // --- message parsers --------------------------------------------------------
 
 function parseCreateRoomResponse(message) {
@@ -382,6 +392,7 @@ module.exports = {
     buildOffer,
     buildAnswer,
     buildTrickle,
+    buildDiagReport,
     parseCreateRoomResponse,
     parseJoinRoomCallback,
     parseJoinNotify,
