@@ -1,19 +1,13 @@
 'use strict';
 
-// Lightweight, bounded per-session signaling trace and peer diagnostic report store.
-// Holds recent signaling attempts in memory past session sweep so that when a peer
-// later reports a WebRTC failure (15-40s after gathering finished), the server-side
-// relay timeline is still available to correlate with host and client reports, and
-// writes combined 3-sided JSON bundles to a strictly capped rolling directory.
-
-const fs = require('node:fs');
-const path = require('node:path');
+// Lightweight, in-memory signaling trace builder for signal-server.
+// Performs zero disk I/O and forwards traces fire-and-forget to telemetry-server
+// over Docker's internal network. Any collector failure is silently ignored so
+// telemetry can never slow down or break WebRTC signaling.
 
 const DEFAULT_MAX_TRACES = 200;
-const DEFAULT_MAX_FILES = 50;
 const MAX_EVENTS_PER_TRACE = 100;
-const MAX_REPORT_BYTES = 48 * 1024;
-const SAFE_TOKEN_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const DEFAULT_FLUSH_DEBOUNCE_MS = 500;
 
 function extractOfferAnswerSummary(payloadBuffer) {
     if (!Buffer.isBuffer(payloadBuffer) || payloadBuffer.length === 0) {
@@ -62,15 +56,51 @@ function summarizeCandidate(candidateBuffer) {
     };
 }
 
-function createDiagnosticsStore({
+function createTraceForwarder({
+    telemetryTraceUrl = null,
     maxTraces = DEFAULT_MAX_TRACES,
-    diagDir = null,
-    maxFiles = DEFAULT_MAX_FILES,
+    flushDebounceMs = DEFAULT_FLUSH_DEBOUNCE_MS,
 } = {}) {
     const traces = new Map();
+    const timers = new Map();
 
-    if (diagDir) {
-        fs.mkdirSync(diagDir, { recursive: true });
+    function postTrace(trace) {
+        if (!telemetryTraceUrl) return;
+        const body = JSON.stringify({
+            sessionToken: trace.sessionToken,
+            roomCode: trace.roomCode,
+            connectionId: trace.connectionId,
+            startedAt: trace.startedAt,
+            events: trace.events,
+        });
+
+        fetch(telemetryTraceUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body,
+            signal: AbortSignal.timeout(2000),
+        }).catch(() => {
+            // Best-effort only: telemetry outages must never affect signaling.
+        });
+    }
+
+    function scheduleFlush(token) {
+        if (!telemetryTraceUrl || timers.has(token)) return;
+        const timer = setTimeout(() => {
+            timers.delete(token);
+            const trace = traces.get(token);
+            if (trace) postTrace(trace);
+        }, flushDebounceMs);
+        if (typeof timer.unref === 'function') timer.unref();
+        timers.set(token, timer);
+    }
+
+    function cancelTimer(token) {
+        const timer = timers.get(token);
+        if (timer) {
+            clearTimeout(timer);
+            timers.delete(token);
+        }
     }
 
     function startTrace(token, { roomCode = null, hostPlayerID, clientPlayerID }) {
@@ -83,18 +113,17 @@ function createDiagnosticsStore({
             connectionId: null,
             createdAt: now,
             startedAt: new Date(now).toISOString(),
-            updatedAt: new Date(now).toISOString(),
             events: [{ t: 0, event: 'session_minted', roomCode }],
-            hostReport: null,
-            clientReport: null,
         };
 
         traces.set(token, trace);
         while (traces.size > maxTraces) {
             const oldestKey = traces.keys().next().value;
+            cancelTimer(oldestKey);
             traces.delete(oldestKey);
         }
 
+        scheduleFlush(token);
         return trace;
     }
 
@@ -107,174 +136,34 @@ function createDiagnosticsStore({
             trace.connectionId = details.connectionId;
         }
 
-        trace.updatedAt = new Date().toISOString();
         trace.events.push({
             t: Date.now() - trace.createdAt,
             event,
             ...details,
         });
+
+        scheduleFlush(token);
     }
 
-    function persistBundle(trace) {
-        if (!diagDir || !SAFE_TOKEN_RE.test(trace.sessionToken)) return;
-
-        try {
-            fs.mkdirSync(diagDir, { recursive: true });
-            const targetPath = path.join(diagDir, `${trace.sessionToken}.json`);
-            const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-            fs.writeFileSync(tmpPath, JSON.stringify(trace, null, 2), 'utf-8');
-            fs.renameSync(tmpPath, targetPath);
-
-            pruneOldFiles();
-        } catch (err) {
-            console.warn('[diag] Failed to persist diagnostic bundle:', err.message);
-        }
-    }
-
-    function pruneOldFiles() {
-        if (!diagDir || maxFiles <= 0) return;
-
-        const entries = fs.readdirSync(diagDir)
-            .filter((name) => name.endsWith('.json'))
-            .map((name) => {
-                const fullPath = path.join(diagDir, name);
-                try {
-                    const stat = fs.statSync(fullPath);
-                    return { fullPath, mtimeMs: stat.mtimeMs };
-                } catch {
-                    return null;
-                }
-            })
-            .filter(Boolean);
-
-        if (entries.length <= maxFiles) return;
-
-        entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
-        const toDelete = entries.slice(0, entries.length - maxFiles);
-        for (const item of toDelete) {
-            try {
-                fs.unlinkSync(item.fullPath);
-            } catch {
-                // Ignore races if already removed.
-            }
-        }
-    }
-
-    /**
-     * Attach a JSON diagnostic report submitted by a peer over opcode 0x0A.
-     * Authenticated strictly by socket playerID against the session trace.
-     */
-    function attachPeerReport(token, senderPlayerID, rawPayloadBuffer) {
-        if (!Buffer.isBuffer(rawPayloadBuffer) || rawPayloadBuffer.length === 0) {
-            return { ok: false, reason: 'empty_payload' };
-        }
-        if (rawPayloadBuffer.length > MAX_REPORT_BYTES) {
-            return { ok: false, reason: 'payload_too_large' };
-        }
-
+    function finishTrace(token, reason) {
         const trace = traces.get(token);
-        if (!trace) {
-            return { ok: false, reason: 'unknown_session' };
-        }
+        if (!trace) return;
 
-        const isHost = senderPlayerID === trace.hostPlayerID;
-        const isClient = senderPlayerID === trace.clientPlayerID;
-        if (!isHost && !isClient) {
-            return { ok: false, reason: 'not_session_member' };
-        }
-
-        let parsed;
-        try {
-            parsed = JSON.parse(rawPayloadBuffer.toString('utf-8'));
-        } catch {
-            return { ok: false, reason: 'invalid_json' };
-        }
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            return { ok: false, reason: 'invalid_json' };
-        }
-
-        let role;
-        if (isHost && isClient) {
-            role = parsed.role === 'host' ? 'host' : 'client';
-        } else {
-            role = isHost ? 'host' : 'client';
-        }
-
-        const stamped = {
-            receivedAt: new Date().toISOString(),
-            ...parsed,
-            role,
-        };
-
-        if (role === 'host') trace.hostReport = stamped;
-        else trace.clientReport = stamped;
-
-        recordEvent(token, 'diag_received', {
-            role,
-            outcome: typeof parsed.outcome === 'string' ? parsed.outcome : null,
-            bytes: rawPayloadBuffer.length,
-        });
-
-        persistBundle(trace);
-        return { ok: true, role };
-    }
-
-    function getTrace(token) {
-        if (traces.has(token)) return traces.get(token);
-
-        if (diagDir && SAFE_TOKEN_RE.test(token)) {
-            const filePath = path.join(diagDir, `${token}.json`);
-            try {
-                if (fs.existsSync(filePath)) {
-                    return JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-                }
-            } catch {
-                return null;
-            }
-        }
-        return null;
-    }
-
-    function listBundles({ onlyWithReports = true } = {}) {
-        const byToken = new Map();
-
-        if (diagDir && fs.existsSync(diagDir)) {
-            for (const name of fs.readdirSync(diagDir)) {
-                if (!name.endsWith('.json')) continue;
-                try {
-                    const data = JSON.parse(fs.readFileSync(path.join(diagDir, name), 'utf-8'));
-                    if (data && data.sessionToken) byToken.set(data.sessionToken, data);
-                } catch {
-                    // Ignore malformed or partially written files.
-                }
-            }
-        }
-
-        for (const [token, trace] of traces.entries()) {
-            byToken.set(token, trace);
-        }
-
-        const summaries = [];
-        for (const trace of byToken.values()) {
-            const hasHost = Boolean(trace.hostReport);
-            const hasClient = Boolean(trace.clientReport);
-            if (onlyWithReports && !hasHost && !hasClient) continue;
-
-            summaries.push({
-                sessionToken: trace.sessionToken,
-                roomCode: trace.roomCode,
-                startedAt: trace.startedAt,
-                updatedAt: trace.updatedAt,
-                hasHostReport: hasHost,
-                hasClientReport: hasClient,
-                hostOutcome: trace.hostReport ? (trace.hostReport.outcome || null) : null,
-                clientOutcome: trace.clientReport ? (trace.clientReport.outcome || null) : null,
-                eventCount: Array.isArray(trace.events) ? trace.events.length : 0,
+        if (trace.events.length < MAX_EVENTS_PER_TRACE) {
+            trace.events.push({
+                t: Date.now() - trace.createdAt,
+                event: 'session_swept',
+                reason,
             });
         }
 
-        summaries.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
-        return summaries;
+        cancelTimer(token);
+        postTrace(trace);
+        traces.delete(token);
+    }
+
+    function getTrace(token) {
+        return traces.get(token) || null;
     }
 
     function size() {
@@ -284,16 +173,14 @@ function createDiagnosticsStore({
     return {
         startTrace,
         recordEvent,
-        attachPeerReport,
+        finishTrace,
         getTrace,
-        listBundles,
         size,
     };
 }
 
 module.exports = {
-    MAX_REPORT_BYTES,
-    createDiagnosticsStore,
+    createTraceForwarder,
     extractOfferAnswerSummary,
     summarizeCandidate,
 };

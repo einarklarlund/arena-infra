@@ -1,7 +1,7 @@
 const uWS = require('uWebSockets.js');
 const crypto = require('crypto');
 const {
-    createDiagnosticsStore,
+    createTraceForwarder,
     extractOfferAnswerSummary,
     summarizeCandidate,
 } = require('./diagnostics');
@@ -38,29 +38,11 @@ const rooms = {}; //room key - host ws
 // Signaling sessions - see the CONTEXT.md glossary.
 const sessions = {}; //session token - { hostPlayerID, clientPlayerID, connectionId, createdAt, answerRelayed, hostDoneGathering, clientDoneGathering }
 
-const diagStore = createDiagnosticsStore({
+const diagStore = createTraceForwarder({
+    telemetryTraceUrl: process.env.TELEMETRY_TRACE_URL || null,
     maxTraces: parseInt(process.env.DIAG_MAX_TRACES, 10) || 200,
-    diagDir: process.env.DIAG_DIR || null,
-    maxFiles: parseInt(process.env.DIAG_MAX_FILES, 10) || 50,
+    flushDebounceMs: parseInt(process.env.TELEMETRY_FLUSH_MS, 10) || 500,
 });
-const diagAdminToken = process.env.DIAG_ADMIN_TOKEN || '';
-
-function authorizeDiagRequest(req) {
-    if (!diagAdminToken) return 'disabled';
-    const header = req.getHeader('authorization') || '';
-    const prefix = 'Bearer ';
-    if (!header.startsWith(prefix)) return 'unauthorized';
-    const provided = Buffer.from(header.slice(prefix.length), 'utf-8');
-    const expected = Buffer.from(diagAdminToken, 'utf-8');
-    if (provided.length !== expected.length) return 'unauthorized';
-    return crypto.timingSafeEqual(provided, expected) ? 'ok' : 'unauthorized';
-}
-
-function sendJson(res, status, body) {
-    res.writeStatus(status)
-        .writeHeader('content-type', 'application/json')
-        .end(JSON.stringify(body));
-}
 
 const createRoom = 0x01; //responded to directly with the room code
 const attemptToJoinRoom = 0x02; //responded to directly if join code is valid and if host has been notified
@@ -71,7 +53,6 @@ const receivedAnswerFromClient = 0x05; //client has received the offer, has star
 const ping = 0x07; //simple manual ping
 const trickleToClient = 0x08; //host's candidate for the client of the named session
 const trickleToHost = 0x09; //client's candidate for the host of the named session
-const reportDiagnostics = 0x0A; //peer's diagnostic JSON snapshot for the named session
 
 
 
@@ -84,26 +65,9 @@ const app = uWS.App().get('/health', (res) => {
     res.writeStatus('200 OK')
         .writeHeader('content-type', 'application/json')
         .end('{"status":"ok"}');
-}).get('/diag', (res, req) => {
-    const auth = authorizeDiagRequest(req);
-    if (auth === 'disabled') return sendJson(res, '404 Not Found', { error: 'diagnostics_http_disabled' });
-    if (auth !== 'ok') return sendJson(res, '401 Unauthorized', { error: 'unauthorized' });
-
-    const onlyWithReports = req.getQuery('all') !== '1';
-    sendJson(res, '200 OK', { sessions: diagStore.listBundles({ onlyWithReports }) });
-}).get('/diag/:token', (res, req) => {
-    const auth = authorizeDiagRequest(req);
-    if (auth === 'disabled') return sendJson(res, '404 Not Found', { error: 'diagnostics_http_disabled' });
-    if (auth !== 'ok') return sendJson(res, '401 Unauthorized', { error: 'unauthorized' });
-
-    const token = req.getParameter(0);
-    const bundle = diagStore.getTrace(token);
-    if (!bundle) return sendJson(res, '404 Not Found', { error: 'not_found' });
-    sendJson(res, '200 OK', bundle);
 }).ws('/Signal', {
 
     idleTimeout: IdleTimeout,
-    maxPayloadLength: 64 * 1024,
     sendPingsAutomatically: false,
 
     upgrade: (res, req, context) => {
@@ -317,10 +281,6 @@ const app = uWS.App().get('/health', (res) => {
                 relayCandidate(ws, messageData, trickleToHost);
                 break;
 
-            case reportDiagnostics: // A peer's WebRTC diagnostic report for a session
-                handleDiagnosticsReport(ws, messageData);
-                break;
-
             case ping:
                 break;
 
@@ -474,7 +434,7 @@ function sweepSession(token, reason) {
     if (!sessions.hasOwnProperty(token)) return;
 
     delete sessions[token];
-    diagStore.recordEvent(token, 'session_swept', { reason });
+    diagStore.finishTrace(token, reason);
     console.log(`Session ${token} swept (${reason}). ${Object.keys(sessions).length} live.`);
 }
 
@@ -578,20 +538,6 @@ function relayCandidate(ws, messageData, direction) {
     if (candidateData.length === 0) {
         session[role.doneGathering] = true;
         sweepIfConcluded(token, session);
-    }
-}
-
-function handleDiagnosticsReport(ws, messageData) {
-    if (messageData.length < 2) return;
-    const tokenField = readLengthPrefixed(messageData, 1);
-    const token = tokenField.value;
-    const payload = messageData.slice(tokenField.offset);
-
-    const result = diagStore.attachPeerReport(token, ws.playerID, payload);
-    if (result.ok) {
-        console.log(`Diagnostics report stored for session ${token} (${result.role}, ${payload.length} bytes).`);
-    } else {
-        console.log(`Diagnostics report for session ${token} from player ${ws.playerID} rejected (${result.reason}).`);
     }
 }
 

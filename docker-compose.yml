@@ -62,10 +62,7 @@ services:
       - "127.0.0.1:9001:9001"
     environment:
       - REDIS_URL=redis://redis:6379
-      - DIAG_DIR=/data/diag
-      - DIAG_MAX_FILES=50
-    volumes:
-      - arena-diag:/data/diag
+      - TELEMETRY_TRACE_URL=http://telemetry-server:3001/internal/signal-trace
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9001/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
@@ -109,5 +106,4 @@ networks:
     driver: bridge
 
 volumes:
-  arena-diag:
   arena-telemetry:
