@@ -1,19 +1,25 @@
-# Must use slim instead of alpine for glibc, used by uWebSockets
-FROM node:20-slim
+# Stage 1: Install production dependencies (git/build tools stay out of the final image)
+FROM node:20-slim AS builder
 
-# Install build essentials for uWebSockets.js native modules
-RUN apt-get update && apt-get install -y \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 \
     build-essential \
     git \
+    ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
 COPY package*.json ./
-RUN npm install --production
+RUN npm ci --omit=dev
 
-COPY . .
+# Stage 2: Minimal runtime image (must stay glibc-based slim for uWebSockets.js)
+FROM node:20-slim
+
+WORKDIR /app
+
+COPY --from=builder /app/node_modules ./node_modules
+COPY package.json SignalServer.js ./
 
 EXPOSE 9001
 CMD ["node", "SignalServer.js"]
