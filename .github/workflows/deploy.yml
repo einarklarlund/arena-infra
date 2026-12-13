@@ -5,8 +5,31 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+# Queue concurrent backend deploys rather than cancelling a mid-flight SSH deploy.
+concurrency:
+  group: deploy-arena-infra
+  cancel-in-progress: false
+
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Run signal-server tests
+        working-directory: ./signal-server
+        run: |
+          npm ci
+          npm test
+
   build-and-push:
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -42,6 +65,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GITHUB_REPOSITORY: ${{ github.repository }}
+      GITHUB_ACTOR: ${{ github.actor }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Deploy to Droplet via SSH
         uses: appleboy/ssh-action@v1.0.3
@@ -49,20 +74,50 @@ jobs:
           host: ${{ secrets.DROPLET_IP }}
           username: ${{ secrets.DROPLET_USER }}
           key: ${{ secrets.DROPLET_SSH_KEY }}
-          envs: GITHUB_REPOSITORY
+          envs: GITHUB_REPOSITORY,GITHUB_ACTOR,GITHUB_TOKEN
           script: |
+            set -euo pipefail
             cd ~/arena-infra
-            
-            # Pull latest docker-compose file
-            git pull origin main
-            
+
+            # Pull latest compose, scripts, and config
+            git pull --ff-only origin main
+
+            # Enforce droplet hardening on every deploy (idempotent; skips restarts when unchanged)
+            bash ./infra/ensure-host.sh
+
             # Log into GHCR on the Droplet
-            echo ${{ secrets.GITHUB_TOKEN }} | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-            
-            export GITHUB_REPOSITORY=$GITHUB_REPOSITORY
+            printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+            export GITHUB_REPOSITORY="$GITHUB_REPOSITORY"
             # CORS disabled for prod deployments - it will be set by nginx
             export ENABLE_CORS=false
 
-            # Compose docker images
+            # Pull slim images and recreate updated containers, removing any retired ones
             docker compose pull
-            docker compose up -d
+            docker compose up -d --remove-orphans
+
+            # Verify both servers come up healthy before declaring deploy successful
+            wait_for_health() {
+              local name="$1"
+              local url="$2"
+              for i in $(seq 1 30); do
+                if curl -fsS "$url" >/dev/null 2>&1; then
+                  echo "[deploy] $name healthy ($url)"
+                  return 0
+                fi
+                sleep 1
+              done
+              echo "[deploy] ERROR: $name failed health check at $url" >&2
+              docker compose logs --tail=50 "$name" >&2 || true
+              return 1
+            }
+
+            wait_for_health main-server http://127.0.0.1:3000/health
+            wait_for_health signal-server http://127.0.0.1:9001/health
+
+            # Reclaim disk space from superseded images and stale build cache after every deploy
+            docker image prune -f
+            docker builder prune -f --filter "until=168h" || true
+
+            echo "[deploy] Disk usage after deploy:"
+            df -h /
