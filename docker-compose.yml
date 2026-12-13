@@ -33,7 +33,7 @@ services:
     mem_limit: 128m
     logging: *default-logging
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       - REDIS_URL=redis://redis:6379
       - ENABLE_CORS=${ENABLE_CORS:-true}
@@ -59,7 +59,7 @@ services:
     mem_limit: 256m
     logging: *default-logging
     ports:
-      - "9001:9001"
+      - "127.0.0.1:9001:9001"
     environment:
       - REDIS_URL=redis://redis:6379
     healthcheck:
