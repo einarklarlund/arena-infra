@@ -6,6 +6,8 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 if [ "$(id -u)" -eq 0 ]; then
     SUDO=""
 elif sudo -n true 2>/dev/null; then
@@ -234,7 +236,72 @@ EOF
 
 ensure_unattended_upgrades
 
-# 9. Apply only what changed
+# 9. Sync and validate version-controlled Nginx site config (with automatic rollback on nginx -t failure).
+ensure_nginx_config() {
+    local src="$SCRIPT_DIR/nginx/einark.duckdns.org.conf"
+    local available="/etc/nginx/sites-available/einark.duckdns.org"
+    local enabled="/etc/nginx/sites-enabled/einark.duckdns.org"
+    local cert="/etc/letsencrypt/live/einark.duckdns.org/fullchain.pem"
+
+    if ! command -v nginx >/dev/null 2>&1 || [ ! -f "$src" ]; then
+        return 0
+    fi
+    if ! $SUDO test -f "$cert"; then
+        echo "[ensure-host] Skipping Nginx site sync: TLS cert $cert not present yet."
+        return 0
+    fi
+
+    local backup=""
+    local changed=0
+    if $SUDO test -f "$available"; then
+        backup=$(mktemp)
+        $SUDO cp "$available" "$backup"
+    fi
+
+    if write_if_changed "$available" < "$src"; then
+        echo "[ensure-host] Updated $available"
+        changed=1
+    fi
+
+    if ! $SUDO test -L "$enabled" || [ "$($SUDO readlink -f "$enabled")" != "$available" ]; then
+        $SUDO ln -sfn "$available" "$enabled"
+        echo "[ensure-host] Linked $enabled -> $available"
+        changed=1
+    fi
+
+    # Warn if another enabled site file also claims einark.duckdns.org (e.g., an older manually named config)
+    local other
+    for other in /etc/nginx/sites-enabled/*; do
+        [ -e "$other" ] || continue
+        [ "$other" = "$enabled" ] && continue
+        if $SUDO grep -q 'einark\.duckdns\.org' "$other" 2>/dev/null; then
+            echo "[ensure-host] WARNING: $other also configures einark.duckdns.org; remove it to avoid duplicate server blocks." >&2
+        fi
+    done
+
+    if [ "$changed" -eq 1 ]; then
+        if $SUDO nginx -t; then
+            echo "[ensure-host] Reloading nginx"
+            $SUDO systemctl reload nginx
+        else
+            echo "[ensure-host] ERROR: nginx -t failed; restoring previous config" >&2
+            if [ -n "$backup" ]; then
+                $SUDO install -m 0644 "$backup" "$available"
+            else
+                $SUDO rm -f "$enabled" "$available"
+            fi
+            rm -f "$backup"
+            return 1
+        fi
+    fi
+
+    [ -n "$backup" ] && rm -f "$backup"
+    $SUDO systemctl enable --now nginx >/dev/null
+}
+
+ensure_nginx_config
+
+# 10. Apply only what changed
 if [ "$JOURNALD_CHANGED" -eq 1 ]; then
     $SUDO systemctl restart systemd-journald
     $SUDO journalctl --vacuum-size=200M
