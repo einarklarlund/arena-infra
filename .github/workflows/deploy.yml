@@ -28,6 +28,10 @@ jobs:
           npm ci
           npm test
 
+      - name: Run telemetry-server tests
+        working-directory: ./telemetry-server
+        run: npm test
+
   build-and-push:
     needs: test
     runs-on: ubuntu-latest
@@ -59,6 +63,13 @@ jobs:
           context: ./signal-server
           push: true
           tags: ghcr.io/${{ github.repository }}/signal-server:latest
+
+      - name: Build and Push Telemetry Server
+        uses: docker/build-push-action@v5
+        with:
+          context: ./telemetry-server
+          push: true
+          tags: ghcr.io/${{ github.repository }}/telemetry-server:latest
 
   deploy:
     needs: build-and-push
@@ -125,6 +136,7 @@ jobs:
 
             wait_for_health main-server http://127.0.0.1:3000/health
             wait_for_health signal-server http://127.0.0.1:9001/health
+            wait_for_health telemetry-server http://127.0.0.1:3001/health
 
             # Reclaim disk space from superseded images and stale build cache after every deploy
             docker image prune -f

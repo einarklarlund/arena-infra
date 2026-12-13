@@ -1,0 +1,15 @@
+{
+  "name": "arena-telemetry-server",
+  "version": "1.0.0",
+  "description": "Diagnostics and telemetry collector for Arena",
+  "main": "TelemetryServer.js",
+  "scripts": {
+    "test": "node --test test/",
+    "start": "node TelemetryServer.js"
+  },
+  "license": "ISC",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=20"
+  }
+}
