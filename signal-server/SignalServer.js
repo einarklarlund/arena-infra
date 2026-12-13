@@ -50,7 +50,11 @@ const pingBuffer = Buffer.alloc(1);
 pingBuffer[0] = ping;
 
 
-const app = uWS.App().ws('/Signal', {
+const app = uWS.App().get('/health', (res) => {
+    res.writeStatus('200 OK')
+        .writeHeader('content-type', 'application/json')
+        .end('{"status":"ok"}');
+}).ws('/Signal', {
 
     idleTimeout: IdleTimeout,
     sendPingsAutomatically: false,

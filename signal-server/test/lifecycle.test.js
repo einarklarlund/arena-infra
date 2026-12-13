@@ -178,3 +178,11 @@ test('a live attempt started after an abandoned one still routes', async () => {
         assert.equal(parseTrickle(await host.next()).candidate, 'candidate:fresh');
     }, { env: { SESSION_TTL_MS: '400' } });
 });
+
+test('GET /health returns 200 ok', async () => {
+    await withServer(async (server) => {
+        const res = await fetch(`http://127.0.0.1:${server.port}/health`);
+        assert.equal(res.status, 200);
+        assert.deepEqual(await res.json(), { status: 'ok' });
+    });
+});

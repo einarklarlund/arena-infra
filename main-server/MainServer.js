@@ -24,6 +24,10 @@ if (process.env.ENABLE_CORS === 'true') {
 
 app.use(express.json());
 
+app.get('/health', (req, res) => {
+    res.json({ status: 'ok' });
+});
+
 app.get('/Servers', async (req, res) => {
 
     try {
