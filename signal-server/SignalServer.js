@@ -43,6 +43,24 @@ const diagStore = createDiagnosticsStore({
     diagDir: process.env.DIAG_DIR || null,
     maxFiles: parseInt(process.env.DIAG_MAX_FILES, 10) || 50,
 });
+const diagAdminToken = process.env.DIAG_ADMIN_TOKEN || '';
+
+function authorizeDiagRequest(req) {
+    if (!diagAdminToken) return 'disabled';
+    const header = req.getHeader('authorization') || '';
+    const prefix = 'Bearer ';
+    if (!header.startsWith(prefix)) return 'unauthorized';
+    const provided = Buffer.from(header.slice(prefix.length), 'utf-8');
+    const expected = Buffer.from(diagAdminToken, 'utf-8');
+    if (provided.length !== expected.length) return 'unauthorized';
+    return crypto.timingSafeEqual(provided, expected) ? 'ok' : 'unauthorized';
+}
+
+function sendJson(res, status, body) {
+    res.writeStatus(status)
+        .writeHeader('content-type', 'application/json')
+        .end(JSON.stringify(body));
+}
 
 const createRoom = 0x01; //responded to directly with the room code
 const attemptToJoinRoom = 0x02; //responded to directly if join code is valid and if host has been notified
@@ -66,6 +84,22 @@ const app = uWS.App().get('/health', (res) => {
     res.writeStatus('200 OK')
         .writeHeader('content-type', 'application/json')
         .end('{"status":"ok"}');
+}).get('/diag', (res, req) => {
+    const auth = authorizeDiagRequest(req);
+    if (auth === 'disabled') return sendJson(res, '404 Not Found', { error: 'diagnostics_http_disabled' });
+    if (auth !== 'ok') return sendJson(res, '401 Unauthorized', { error: 'unauthorized' });
+
+    const onlyWithReports = req.getQuery('all') !== '1';
+    sendJson(res, '200 OK', { sessions: diagStore.listBundles({ onlyWithReports }) });
+}).get('/diag/:token', (res, req) => {
+    const auth = authorizeDiagRequest(req);
+    if (auth === 'disabled') return sendJson(res, '404 Not Found', { error: 'diagnostics_http_disabled' });
+    if (auth !== 'ok') return sendJson(res, '401 Unauthorized', { error: 'unauthorized' });
+
+    const token = req.getParameter(0);
+    const bundle = diagStore.getTrace(token);
+    if (!bundle) return sendJson(res, '404 Not Found', { error: 'not_found' });
+    sendJson(res, '200 OK', bundle);
 }).ws('/Signal', {
 
     idleTimeout: IdleTimeout,

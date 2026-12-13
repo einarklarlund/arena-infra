@@ -133,3 +133,48 @@ test('0x0A merges host and client reports with the server trace even after sessi
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 });
+
+test('GET /diag is disabled (404) when DIAG_ADMIN_TOKEN is unset', async () => {
+    await withServer(async (server) => {
+        const res = await fetch(`http://127.0.0.1:${server.port}/diag`);
+        assert.equal(res.status, 404);
+    });
+});
+
+test('GET /diag and GET /diag/:token require Bearer auth and return merged bundles', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'arena-diag-http-'));
+    const adminToken = 'test-secret-token-123';
+    try {
+        await withServer(async (server) => {
+            const { client, sessionToken } = await establishOfferedAttempt(server);
+            client.send(buildDiagReport(sessionToken, { outcome: 'failed', requestsSent: 42 }));
+            await delay(100);
+
+            const unauth = await fetch(`http://127.0.0.1:${server.port}/diag`);
+            assert.equal(unauth.status, 401);
+
+            const wrong = await fetch(`http://127.0.0.1:${server.port}/diag`, {
+                headers: { Authorization: 'Bearer wrong-token' },
+            });
+            assert.equal(wrong.status, 401);
+
+            const listRes = await fetch(`http://127.0.0.1:${server.port}/diag`, {
+                headers: { Authorization: `Bearer ${adminToken}` },
+            });
+            assert.equal(listRes.status, 200);
+            const listBody = await listRes.json();
+            assert.equal(listBody.sessions.length, 1);
+            assert.equal(listBody.sessions[0].sessionToken, sessionToken);
+            assert.equal(listBody.sessions[0].hasClientReport, true);
+
+            const detailRes = await fetch(`http://127.0.0.1:${server.port}/diag/${sessionToken}`, {
+                headers: { Authorization: `Bearer ${adminToken}` },
+            });
+            assert.equal(detailRes.status, 200);
+            const detail = await detailRes.json();
+            assert.equal(detail.clientReport.requestsSent, 42);
+        }, { env: { DIAG_DIR: tmpDir, DIAG_ADMIN_TOKEN: adminToken } });
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
