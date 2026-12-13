@@ -154,7 +154,30 @@ then
     SYSTEMD_CHANGED=1
 fi
 
-# 6. Apply only what changed
+# 6. Enforce host firewall (UFW): allow SSH, HTTP (Let's Encrypt), and HTTPS only.
+# Allow rules are always added before enabling so SSH can never be cut off.
+ensure_ufw() {
+    if ! command -v ufw >/dev/null 2>&1; then
+        echo "[ensure-host] Installing ufw"
+        $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+        $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ufw
+    fi
+
+    $SUDO ufw allow 22/tcp >/dev/null
+    $SUDO ufw allow 80/tcp >/dev/null
+    $SUDO ufw allow 443/tcp >/dev/null
+    $SUDO ufw default deny incoming >/dev/null
+    $SUDO ufw default allow outgoing >/dev/null
+
+    if ! $SUDO ufw status | grep -q '^Status: active'; then
+        echo "[ensure-host] Enabling ufw"
+        $SUDO ufw --force enable >/dev/null
+    fi
+}
+
+ensure_ufw
+
+# 7. Apply only what changed
 if [ "$JOURNALD_CHANGED" -eq 1 ]; then
     $SUDO systemctl restart systemd-journald
     $SUDO journalctl --vacuum-size=200M
