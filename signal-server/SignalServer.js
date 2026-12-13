@@ -1,5 +1,10 @@
 const uWS = require('uWebSockets.js');
 const crypto = require('crypto');
+const {
+    createDiagnosticsStore,
+    extractOfferAnswerSummary,
+    summarizeCandidate,
+} = require('./diagnostics');
 
 const Redis = require('ioredis');
 const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
@@ -32,6 +37,10 @@ const rooms = {}; //room key - host ws
 
 // Signaling sessions - see the CONTEXT.md glossary.
 const sessions = {}; //session token - { hostPlayerID, clientPlayerID, connectionId, createdAt, answerRelayed, hostDoneGathering, clientDoneGathering }
+
+const diagStore = createDiagnosticsStore({
+    maxTraces: parseInt(process.env.DIAG_MAX_TRACES, 10) || 200,
+});
 
 const createRoom = 0x01; //responded to directly with the room code
 const attemptToJoinRoom = 0x02; //responded to directly if join code is valid and if host has been notified
@@ -139,7 +148,8 @@ const app = uWS.App().get('/health', (res) => {
                     // the connection ID later, at offer time.
                     const joinRoom_SessionToken = mintSession(
                         rooms[joinRoom_RoomID].playerID,
-                        ws.playerID
+                        ws.playerID,
+                        joinRoom_RoomID
                     );
                     responseBuffer = Buffer.concat([
                         Buffer.from([joinRoomCallback, 1]),
@@ -180,15 +190,18 @@ const app = uWS.App().get('/health', (res) => {
 
                 const sendOffer_session = sessions[sendOffer_token];
                 if (!sendOffer_session) {
+                    diagStore.recordEvent(sendOffer_token, 'offer_dropped', { reason: 'no_live_session', senderPlayerID: ws.playerID });
                     console.log(`Offer named no live session (token ${sendOffer_token}) - dropped.`);
                     break;
                 }
                 // Sender identity is by socket, so the host cannot be impersonated.
                 if (ws.playerID !== sendOffer_session.hostPlayerID) {
+                    diagStore.recordEvent(sendOffer_token, 'offer_dropped', { reason: 'not_host', senderPlayerID: ws.playerID });
                     console.log(`Offer into session ${sendOffer_token} from player ${ws.playerID}, not its host - dropped.`);
                     break;
                 }
                 if (sendOffer_targetPlayerID !== sendOffer_session.clientPlayerID) {
+                    diagStore.recordEvent(sendOffer_token, 'offer_dropped', { reason: 'wrong_target', senderPlayerID: ws.playerID });
                     console.log(`Offer into session ${sendOffer_token} targets player ${sendOffer_targetPlayerID}, not its client - dropped.`);
                     break;
                 }
@@ -203,6 +216,10 @@ const app = uWS.App().get('/health', (res) => {
                 sendOffer_remainingData.copy(responseBuffer, 5);
 
                 sendData(playerID[sendOffer_session.clientPlayerID], responseBuffer);
+                diagStore.recordEvent(sendOffer_token, 'offer_relayed', {
+                    connectionId: sendOffer_targetPlayerConnectionID,
+                    ...extractOfferAnswerSummary(sendOffer_remainingData),
+                });
 
                 break;
 
@@ -216,19 +233,23 @@ const app = uWS.App().get('/health', (res) => {
 
                 const sendAnswer_session = sessions[sendAnswer_token];
                 if (!sendAnswer_session) {
+                    diagStore.recordEvent(sendAnswer_token, 'answer_dropped', { reason: 'no_live_session', senderPlayerID: ws.playerID });
                     console.log(`Answer named no live session (token ${sendAnswer_token}) - dropped.`);
                     break;
                 }
                 // Sender identity is by socket, so the client cannot be impersonated.
                 if (ws.playerID !== sendAnswer_session.clientPlayerID) {
+                    diagStore.recordEvent(sendAnswer_token, 'answer_dropped', { reason: 'not_client', senderPlayerID: ws.playerID });
                     console.log(`Answer into session ${sendAnswer_token} from player ${ws.playerID}, not its client - dropped.`);
                     break;
                 }
                 if (sendAnswer_targetPlayerID !== sendAnswer_session.hostPlayerID) {
+                    diagStore.recordEvent(sendAnswer_token, 'answer_dropped', { reason: 'wrong_target', senderPlayerID: ws.playerID });
                     console.log(`Answer into session ${sendAnswer_token} targets player ${sendAnswer_targetPlayerID}, not its host - dropped.`);
                     break;
                 }
                 if (sendAnswer_session.connectionId === undefined) {
+                    diagStore.recordEvent(sendAnswer_token, 'answer_dropped', { reason: 'no_connection_id', senderPlayerID: ws.playerID });
                     console.log(`Answer into session ${sendAnswer_token} carries no connection id yet - dropped.`);
                     break;
                 }
@@ -240,6 +261,10 @@ const app = uWS.App().get('/health', (res) => {
                 sendAnswer_remainingData.copy(responseBuffer, 5);
 
                 sendData(playerID[sendAnswer_session.hostPlayerID], responseBuffer);
+                diagStore.recordEvent(sendAnswer_token, 'answer_relayed', {
+                    connectionId: sendAnswer_session.connectionId,
+                    ...extractOfferAnswerSummary(sendAnswer_remainingData),
+                });
 
                 sendAnswer_session.answerRelayed = true;
                 sweepIfConcluded(sendAnswer_token, sendAnswer_session);
@@ -380,7 +405,7 @@ function generateSessionToken() {
 }
 
 /** Record one peer-connection attempt and return the token that names it. */
-function mintSession(hostPlayerID, clientPlayerID) {
+function mintSession(hostPlayerID, clientPlayerID, roomCode = null) {
     const token = generateSessionToken();
 
     sessions[token] = {
@@ -393,6 +418,7 @@ function mintSession(hostPlayerID, clientPlayerID) {
         clientDoneGathering: false,
     };
 
+    diagStore.startTrace(token, { roomCode, hostPlayerID, clientPlayerID });
     console.log(`Session ${token} minted for host ${hostPlayerID}, client ${clientPlayerID}. ${Object.keys(sessions).length} live.`);
 
     return token;
@@ -406,6 +432,7 @@ function sweepSession(token, reason) {
     if (!sessions.hasOwnProperty(token)) return;
 
     delete sessions[token];
+    diagStore.recordEvent(token, 'session_swept', { reason });
     console.log(`Session ${token} swept (${reason}). ${Object.keys(sessions).length} live.`);
 }
 
@@ -475,17 +502,21 @@ function relayCandidate(ws, messageData, direction) {
     const token = tokenField.value;
     const candidateData = messageData.slice(tokenField.offset);
 
+    const directionLabel = direction === trickleToClient ? 'host->client' : 'client->host';
     const session = sessions[token];
     if (!session) {
+        diagStore.recordEvent(token, 'candidate_dropped', { direction: directionLabel, reason: 'no_live_session', senderPlayerID: ws.playerID });
         console.log(`Trickle named no live session (token ${token}) - dropped.`);
         return;
     }
 
     if (ws.playerID !== session[role.sender]) {
+        diagStore.recordEvent(token, 'candidate_dropped', { direction: directionLabel, reason: `not_${role.label}`, senderPlayerID: ws.playerID });
         console.log(`Trickle into session ${token} from player ${ws.playerID}, not its ${role.label} - dropped.`);
         return;
     }
     if (session.connectionId === undefined) {
+        diagStore.recordEvent(token, 'candidate_dropped', { direction: directionLabel, reason: 'no_connection_id', senderPlayerID: ws.playerID });
         console.log(`Trickle into session ${token} carries no connection id yet - dropped.`);
         return;
     }
@@ -496,6 +527,10 @@ function relayCandidate(ws, messageData, direction) {
     candidateData.copy(responseBuffer, 5);
 
     sendData(playerID[session[role.recipient]], responseBuffer);
+    diagStore.recordEvent(token, 'candidate_relayed', {
+        direction: directionLabel,
+        ...summarizeCandidate(candidateData),
+    });
 
     // An empty candidate is end-of-candidates.
     if (candidateData.length === 0) {

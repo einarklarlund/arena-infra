@@ -19,7 +19,7 @@ FROM node:20-slim
 WORKDIR /app
 
 COPY --from=builder /app/node_modules ./node_modules
-COPY package.json SignalServer.js ./
+COPY package.json SignalServer.js diagnostics.js ./
 
 EXPOSE 9001
 CMD ["node", "SignalServer.js"]
