@@ -88,9 +88,20 @@ jobs:
             # Log into GHCR on the Droplet
             printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
 
-            export GITHUB_REPOSITORY="$GITHUB_REPOSITORY"
+            # Persist deploy environment into .env so manual `docker compose up -d` over SSH works identically
+            touch .env
+            upsert_env() {
+              local key="$1"
+              local val="$2"
+              if grep -q "^${key}=" .env; then
+                sed -i "s|^${key}=.*|${key}=${val}|" .env
+              else
+                printf '%s=%s\n' "$key" "$val" >> .env
+              fi
+            }
+            upsert_env "GITHUB_REPOSITORY" "${GITHUB_REPOSITORY,,}"
             # CORS disabled for prod deployments - it will be set by nginx
-            export ENABLE_CORS=false
+            upsert_env "ENABLE_CORS" "false"
 
             # Pull slim images and recreate updated containers, removing any retired ones
             docker compose pull

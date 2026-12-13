@@ -26,7 +26,7 @@ services:
 
   # Main Server (Port 3000)
   main-server:
-    image: ghcr.io/${GITHUB_REPOSITORY}/main-server:latest
+    image: ghcr.io/${GITHUB_REPOSITORY:-einarklarlund/arena-infra}/main-server:latest
     build: ./main-server
     container_name: arena-main-server
     restart: unless-stopped
@@ -52,7 +52,7 @@ services:
 
   # Signal Server (Port 9001)
   signal-server:
-    image: ghcr.io/${GITHUB_REPOSITORY}/signal-server:latest
+    image: ghcr.io/${GITHUB_REPOSITORY:-einarklarlund/arena-infra}/signal-server:latest
     build: ./signal-server
     container_name: arena-signal-server
     restart: unless-stopped
