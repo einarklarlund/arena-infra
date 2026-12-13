@@ -177,7 +177,44 @@ ensure_ufw() {
 
 ensure_ufw
 
-# 7. Apply only what changed
+# 7. Enforce key-only SSH login (never disables password auth unless an authorized_keys file exists).
+# Named 00-* because OpenSSH applies the FIRST matching directive across sshd_config.d/*.conf.
+ensure_ssh_hardening() {
+    local has_key=0
+    local candidate
+    for candidate in /root/.ssh/authorized_keys "${HOME}/.ssh/authorized_keys"; do
+        if $SUDO test -s "$candidate"; then
+            has_key=1
+            break
+        fi
+    done
+
+    if [ "$has_key" -ne 1 ]; then
+        echo "[ensure-host] WARNING: No non-empty authorized_keys found; skipping SSH hardening to prevent lockout." >&2
+        return 0
+    fi
+
+    local target="/etc/ssh/sshd_config.d/00-arena-hardening.conf"
+    if write_if_changed "$target" <<'EOF'
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin prohibit-password
+EOF
+    then
+        if $SUDO sshd -t; then
+            echo "[ensure-host] Updated $target; reloading sshd"
+            $SUDO systemctl reload ssh 2>/dev/null || $SUDO systemctl reload sshd
+        else
+            echo "[ensure-host] ERROR: sshd -t failed after writing $target; reverting" >&2
+            $SUDO rm -f "$target"
+            return 1
+        fi
+    fi
+}
+
+ensure_ssh_hardening
+
+# 8. Apply only what changed
 if [ "$JOURNALD_CHANGED" -eq 1 ]; then
     $SUDO systemctl restart systemd-journald
     $SUDO journalctl --vacuum-size=200M
