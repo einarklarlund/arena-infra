@@ -30,7 +30,7 @@ const playerID = {}; //uniqueID - player
 
 const rooms = {}; //room key - host ws
 
-// Signaling sessions - see docs/adr/0001 and the CONTEXT.md glossary.
+// Signaling sessions - see the CONTEXT.md glossary.
 const sessions = {}; //session token - { hostPlayerID, clientPlayerID, connectionId, createdAt, answerRelayed, hostDoneGathering, clientDoneGathering }
 
 const createRoom = 0x01; //responded to directly with the room code
@@ -399,7 +399,7 @@ function mintSession(hostPlayerID, clientPlayerID) {
 }
 
 /**
- * Sweep at establish-or-fail (docs/adr/0001) - never merely because the answer
+ * Sweep at establish-or-fail - never merely because the answer
  * was relayed, since candidates keep flowing after it.
  */
 function sweepSession(token, reason) {

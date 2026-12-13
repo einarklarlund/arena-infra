@@ -29,9 +29,3 @@ _Avoid_: player id (that is per-socket), session token
 **Candidate / Trickle / End-of-candidates**:
 A **candidate** is one possible network path for a WebRTC connection. **Trickle** = the peer sends each candidate the instant it is gathered instead of bundling them into the offer/answer; the server relays them verbatim by **session token**. **End-of-candidates** is signalled as a trickle message with an empty candidate string.
 _Avoid_: ICE (protocol-level; here we only relay opaque candidate strings), address, route
-
-## Where the rest lives
-
-- **Why** a contested choice went the way it did is in [docs/adr/](docs/adr/), indexed by [docs/adr/README.md](docs/adr/README.md).
-- **What's planned** is in [docs/plans/](docs/plans/).
-- The game side of this vocabulary and the cross-repo decision records are in `ArenaURP` (`CONTEXT.md`, `docs/adr/0010`–`0012`).

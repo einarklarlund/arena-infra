@@ -15,7 +15,7 @@ const WebSocket = require('ws');
 
 const SERVER_ENTRY = path.join(__dirname, '..', 'SignalServer.js');
 
-// The wire protocol, as the game speaks it (see docs/plans/trickle-ice.md).
+// The wire protocol, as the game speaks it.
 // 0x06 is retired scaffold and must stay unused.
 const OP = {
     createRoom: 0x01,
