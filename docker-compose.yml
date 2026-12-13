@@ -1,11 +1,21 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
-  # Redis: The bridge between the two servers
+  # Redis: Ephemeral room-discovery bridge between signal-server and main-server.
+  # Room entries have a 60s TTL and are heartbeated every 30s, so disk persistence
+  # (RDB/AOF) is disabled to prevent unbounded disk writes in the container layer.
   redis:
     image: redis:alpine
     container_name: arena-redis
-    restart: always
+    restart: unless-stopped
+    mem_limit: 64m
+    logging: *default-logging
     # No 'ports' mapping means it's invisible to the outside world
-    command: ["redis-server", "--appendonly", "yes"]
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "48mb", "--maxmemory-policy", "allkeys-lru"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -19,13 +29,21 @@ services:
     image: ghcr.io/${GITHUB_REPOSITORY}/main-server:latest
     build: ./main-server
     container_name: arena-main-server
-    restart: always
+    restart: unless-stopped
+    mem_limit: 128m
+    logging: *default-logging
     ports:
       - "3000:3000"
     environment:
       - REDIS_URL=redis://redis:6379
       - ENABLE_CORS=${ENABLE_CORS:-true}
       - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     depends_on:
       redis:
         condition: service_healthy
@@ -37,11 +55,19 @@ services:
     image: ghcr.io/${GITHUB_REPOSITORY}/signal-server:latest
     build: ./signal-server
     container_name: arena-signal-server
-    restart: always
+    restart: unless-stopped
+    mem_limit: 256m
+    logging: *default-logging
     ports:
       - "9001:9001"
     environment:
       - REDIS_URL=redis://redis:6379
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9001/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     depends_on:
       redis:
         condition: service_healthy
