@@ -269,22 +269,27 @@ ensure_nginx_config() {
         changed=1
     fi
 
-    # Warn if another enabled site file also claims einark.duckdns.org (e.g., an older manually named config)
+    # Disable any legacy enabled site symlink/file that also claims einark.duckdns.org
+    # (e.g., /etc/nginx/sites-enabled/default) so it cannot shadow the version-controlled config.
     local other
     for other in /etc/nginx/sites-enabled/*; do
-        [ -e "$other" ] || continue
+        [ -e "$other" ] || [ -L "$other" ] || continue
         [ "$other" = "$enabled" ] && continue
         if $SUDO grep -q 'einark\.duckdns\.org' "$other" 2>/dev/null; then
-            echo "[ensure-host] WARNING: $other also configures einark.duckdns.org; remove it to avoid duplicate server blocks." >&2
+            echo "[ensure-host] Disabling conflicting enabled site $other (shadowed einark.duckdns.org)"
+            $SUDO rm -f "$other"
+            changed=1
         fi
     done
 
     if [ "$changed" -eq 1 ]; then
-        if $SUDO nginx -t; then
+        local nginx_test_out
+        if nginx_test_out=$($SUDO nginx -t 2>&1) && ! printf '%s\n' "$nginx_test_out" | grep -qi 'conflicting server name'; then
             echo "[ensure-host] Reloading nginx"
             $SUDO systemctl reload nginx
         else
-            echo "[ensure-host] ERROR: nginx -t failed; restoring previous config" >&2
+            echo "[ensure-host] ERROR: nginx -t failed or reported conflicting server names:" >&2
+            printf '%s\n' "$nginx_test_out" >&2
             if [ -n "$backup" ]; then
                 $SUDO install -m 0644 "$backup" "$available"
             else
