@@ -4,7 +4,7 @@
   "description": "Diagnostics and telemetry collector for Arena",
   "main": "TelemetryServer.js",
   "scripts": {
-    "test": "node --test test/",
+    "test": "node --test test/*.test.js",
     "start": "node TelemetryServer.js"
   },
   "license": "ISC",
