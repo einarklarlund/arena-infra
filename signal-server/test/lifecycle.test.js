@@ -8,10 +8,12 @@ const {
     withServer,
     buildCreateRoom,
     buildAttemptToJoinRoom,
+    buildOffer,
     buildAnswer,
     buildTrickle,
     parseCreateRoomResponse,
     parseJoinRoomCallback,
+    parseOfferToClient,
     parseAnswerToHost,
     parseTrickle,
     establishJoinAttempt,
@@ -21,7 +23,7 @@ const {
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-test('a full attempt run to completion leaves the session table empty', async () => {
+test('a full attempt run to completion sweeps after the concluded grace window', async () => {
     await withServer(async (server) => {
         const { host, client, sessionToken, hostPlayerID, connectionId } =
             await establishOfferedAttempt(server);
@@ -40,9 +42,56 @@ test('a full attempt run to completion leaves the session table empty', async ()
         client.send(buildTrickle(OP.trickleToHost, sessionToken, ''));
         assert.equal(parseTrickle(await host.next()).candidate, '');
 
-        await delay(100);
+        await delay(150);
         assert.equal(liveSessionCount(server), 0);
-    });
+    }, { env: { SESSION_CONCLUDED_GRACE_MS: '50' } });
+});
+
+test('a concluded session stays routable during the grace window for an ICE restart offer/answer/trickle round', async () => {
+    await withServer(async (server) => {
+        const { host, client, sessionToken, hostPlayerID, clientPlayerID, connectionId } =
+            await establishOfferedAttempt(server);
+
+        // Round 1 completes (answer + both end-of-candidates).
+        client.send(buildAnswer(hostPlayerID, sessionToken, 'answer-sdp-1'));
+        assert.equal(parseAnswerToHost(await host.next()).sdp, 'answer-sdp-1');
+        host.send(buildTrickle(OP.trickleToClient, sessionToken, ''));
+        await client.next();
+        client.send(buildTrickle(OP.trickleToHost, sessionToken, ''));
+        await host.next();
+
+        // Still live during grace window.
+        await delay(80);
+        assert.equal(liveSessionCount(server), 1);
+
+        // Round 2: host sends ICE restart offer on the same sessionToken + connectionId.
+        host.send(buildOffer(clientPlayerID, connectionId, sessionToken, 'restart-offer-sdp'));
+        const restartOffer = parseOfferToClient(await client.next());
+        assert.equal(restartOffer.sdp, 'restart-offer-sdp');
+
+        // Wait past the original grace deadline — re-offer must have cancelled the old sweep timer.
+        await delay(250);
+        assert.equal(liveSessionCount(server), 1);
+
+        client.send(buildAnswer(hostPlayerID, sessionToken, 'restart-answer-sdp'));
+        const restartAnswer = parseAnswerToHost(await host.next());
+        assert.equal(restartAnswer.connectionId, connectionId);
+        assert.equal(restartAnswer.sdp, 'restart-answer-sdp');
+
+        host.send(buildTrickle(OP.trickleToClient, sessionToken, 'candidate:restart-host'));
+        assert.equal(parseTrickle(await client.next()).candidate, 'candidate:restart-host');
+        client.send(buildTrickle(OP.trickleToHost, sessionToken, 'candidate:restart-client'));
+        assert.equal(parseTrickle(await host.next()).candidate, 'candidate:restart-client');
+
+        // Round 2 finishes gathering -> sweeps after grace window.
+        host.send(buildTrickle(OP.trickleToClient, sessionToken, ''));
+        await client.next();
+        client.send(buildTrickle(OP.trickleToHost, sessionToken, ''));
+        await host.next();
+
+        await delay(300);
+        assert.equal(liveSessionCount(server), 0);
+    }, { env: { SESSION_CONCLUDED_GRACE_MS: '200' } });
 });
 
 test('relaying the answer never sweeps the session - candidates still flow after it', async () => {
@@ -94,9 +143,9 @@ test("both peers' end-of-candidates arriving ahead of the answer does not sweep 
         assert.equal(parseAnswerToHost(await host.next()).connectionId, connectionId);
 
         // With the answer through, nothing is left to route.
-        await delay(100);
+        await delay(150);
         assert.equal(liveSessionCount(server), 0);
-    });
+    }, { env: { SESSION_CONCLUDED_GRACE_MS: '50' } });
 });
 
 test("a session is swept when its client's socket closes", async () => {

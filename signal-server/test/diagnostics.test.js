@@ -90,7 +90,7 @@ test('signal-server forwards session traces fire-and-forget to TELEMETRY_TRACE_U
             assert.ok(latest.events.some((e) => e.event === 'answer_relayed' && e.ufrag === 'm49e'));
             assert.ok(latest.events.some((e) => e.event === 'candidate_relayed' && e.family === 'ipv4' && e.port === 60970));
             assert.ok(latest.events.some((e) => e.event === 'session_swept'));
-        }, { env: { TELEMETRY_TRACE_URL: `http://127.0.0.1:${port}/internal/signal-trace`, TELEMETRY_FLUSH_MS: '50' } });
+        }, { env: { TELEMETRY_TRACE_URL: `http://127.0.0.1:${port}/internal/signal-trace`, TELEMETRY_FLUSH_MS: '50', SESSION_CONCLUDED_GRACE_MS: '50' } });
     } finally {
         await new Promise((resolve) => collector.close(resolve));
     }
