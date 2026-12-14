@@ -9,11 +9,13 @@ const {
     buildCreateRoom,
     buildAttemptToJoinRoom,
     buildOffer,
+    buildAnswer,
     buildTrickle,
     parseCreateRoomResponse,
     parseJoinRoomCallback,
     parseJoinNotify,
     parseOfferToClient,
+    parseAnswerToHost,
     parseTrickle,
     establishJoinAttempt,
     establishOfferedAttempt,
@@ -175,4 +177,57 @@ test('a trickle on a session the host has not offered on yet is dropped in silen
         await client.expectSilence();
         assert.match(server.log(), /carries no connection id/);
     });
+});
+
+test('srflx candidates are held until answer and both peers gather srflx, while host candidates flow immediately', async () => {
+    await withServer(async (server) => {
+        const { host, client, sessionToken, hostPlayerID } = await establishOfferedAttempt(server);
+
+        const hostLan = 'candidate:0 1 udp 2122252543 192.168.1.10 50000 typ host';
+        const hostSrflx = 'candidate:1 1 udp 1686052863 172.30.0.11 50000 typ srflx raddr 0.0.0.0 rport 0';
+        const clientSrflx = 'candidate:2 1 udp 1686052863 172.30.0.12 40000 typ srflx raddr 0.0.0.0 rport 0';
+
+        // Host LAN candidate relays immediately.
+        host.send(buildTrickle(OP.trickleToClient, sessionToken, hostLan));
+        assert.equal(parseTrickle(await client.next()).candidate, hostLan);
+
+        // Host srflx + end-of-candidates are held until client answers and gathers srflx.
+        host.send(buildTrickle(OP.trickleToClient, sessionToken, hostSrflx));
+        host.send(buildTrickle(OP.trickleToClient, sessionToken, ''));
+        await client.expectSilence(120);
+
+        // Client answers -> relayed immediately, host srflx still waits for client srflx.
+        client.send(buildAnswer(hostPlayerID, sessionToken, 'answer-sdp'));
+        assert.equal(parseAnswerToHost(await host.next()).sdp, 'answer-sdp');
+        await client.expectSilence(120);
+
+        // Client sends srflx -> both directions release together in order.
+        client.send(buildTrickle(OP.trickleToHost, sessionToken, clientSrflx));
+        assert.equal(parseTrickle(await host.next()).candidate, clientSrflx);
+        assert.equal(parseTrickle(await client.next()).candidate, hostSrflx);
+        assert.equal(parseTrickle(await client.next()).candidate, '');
+    }, { env: { SRFLX_HOLD_MAX_MS: '1000' } });
+});
+
+test('held srflx candidates release after SRFLX_HOLD_MAX_MS if the peer never sends srflx', async () => {
+    await withServer(async (server) => {
+        const { host, client, sessionToken } = await establishOfferedAttempt(server);
+
+        const hostSrflx = 'candidate:1 1 udp 1686052863 172.30.0.11 50000 typ srflx raddr 0.0.0.0 rport 0';
+        host.send(buildTrickle(OP.trickleToClient, sessionToken, hostSrflx));
+
+        // Backstop timeout flushes without stalling the join.
+        assert.equal(parseTrickle(await client.next(1000)).candidate, hostSrflx);
+    }, { env: { SRFLX_HOLD_MAX_MS: '150' } });
+});
+
+test('SYNC_SRFLX_RELEASE=false relays srflx candidates immediately', async () => {
+    await withServer(async (server) => {
+        const { host, client, sessionToken } = await establishOfferedAttempt(server);
+
+        const hostSrflx = 'candidate:1 1 udp 1686052863 172.30.0.11 50000 typ srflx raddr 0.0.0.0 rport 0';
+        host.send(buildTrickle(OP.trickleToClient, sessionToken, hostSrflx));
+
+        assert.equal(parseTrickle(await client.next()).candidate, hostSrflx);
+    }, { env: { SYNC_SRFLX_RELEASE: 'false' } });
 });

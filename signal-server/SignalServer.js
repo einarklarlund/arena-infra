@@ -14,6 +14,13 @@ const redis = new Redis(redisUrl);
 // developer's own, consistent with REDIS_URL / ENABLE_CORS.
 const listenPort = parseInt(process.env.SIGNAL_PORT, 10) || 9001;
 
+// Hold srflx candidates until the answer is relayed and both peers have gathered
+// at least one srflx (or finished gathering), then release both directions together
+// so both NATs punch simultaneously instead of letting the client poison the host's NAT.
+const syncSrflxRelease = process.env.SYNC_SRFLX_RELEASE !== 'false';
+const srflxHoldMaxMs = Math.max(50, parseInt(process.env.SRFLX_HOLD_MAX_MS, 10) || 1000);
+const srflxClientDelayMs = Math.max(0, parseInt(process.env.SRFLX_CLIENT_DELAY_MS, 10) || 0);
+
 redis.on('error', (err) => {
     console.warn('[ioredis] Waiting for Redis connection...', err.message);
 });
@@ -269,6 +276,7 @@ const app = uWS.App().get('/health', (res) => {
                 });
 
                 sendAnswer_session.answerRelayed = true;
+                tryReleaseSrflx(sendAnswer_token, sendAnswer_session);
                 sweepIfConcluded(sendAnswer_token, sendAnswer_session);
 
                 break;
@@ -418,6 +426,16 @@ function mintSession(hostPlayerID, clientPlayerID, roomCode = null) {
         answerRelayed: false,
         hostDoneGathering: false,
         clientDoneGathering: false,
+        hostHasSrflx: false,
+        clientHasSrflx: false,
+        srflxReleased: !syncSrflxRelease,
+        clientReleasePending: false,
+        heldCandidates: {
+            [trickleToClient]: [],
+            [trickleToHost]: [],
+        },
+        srflxHoldTimer: null,
+        srflxClientDelayTimer: null,
     };
 
     diagStore.startTrace(token, { roomCode, hostPlayerID, clientPlayerID });
@@ -432,6 +450,16 @@ function mintSession(hostPlayerID, clientPlayerID, roomCode = null) {
  */
 function sweepSession(token, reason) {
     if (!sessions.hasOwnProperty(token)) return;
+
+    const session = sessions[token];
+    if (session.srflxHoldTimer) {
+        clearTimeout(session.srflxHoldTimer);
+        session.srflxHoldTimer = null;
+    }
+    if (session.srflxClientDelayTimer) {
+        clearTimeout(session.srflxClientDelayTimer);
+        session.srflxClientDelayTimer = null;
+    }
 
     delete sessions[token];
     diagStore.finishTrace(token, reason);
@@ -475,14 +503,100 @@ const relayRoles = {
         sender: 'hostPlayerID',
         recipient: 'clientPlayerID',
         doneGathering: 'hostDoneGathering',
+        hasSrflx: 'hostHasSrflx',
+        directionLabel: 'host->client',
     },
     [trickleToHost]: {
         label: 'client',
         sender: 'clientPlayerID',
         recipient: 'hostPlayerID',
         doneGathering: 'clientDoneGathering',
+        hasSrflx: 'clientHasSrflx',
+        directionLabel: 'client->host',
     },
 };
+
+function sendRelayedCandidate(token, session, direction, responseBuffer, summary) {
+    const role = relayRoles[direction];
+    sendData(playerID[session[role.recipient]], responseBuffer);
+    diagStore.recordEvent(token, 'candidate_relayed', {
+        direction: role.directionLabel,
+        ...summary,
+    });
+}
+
+function flushHeldDirection(token, session, direction) {
+    const queue = session.heldCandidates[direction];
+    if (!queue || queue.length === 0) return 0;
+    session.heldCandidates[direction] = [];
+    for (const item of queue) {
+        sendRelayedCandidate(token, session, direction, item.responseBuffer, item.summary);
+    }
+    return queue.length;
+}
+
+function releaseHeldSrflx(token, session, reason) {
+    if (session.srflxReleased) return;
+    session.srflxReleased = true;
+
+    if (session.srflxHoldTimer) {
+        clearTimeout(session.srflxHoldTimer);
+        session.srflxHoldTimer = null;
+    }
+
+    const hostHeldCount = session.heldCandidates[trickleToClient].length;
+    const clientHeldCount = session.heldCandidates[trickleToHost].length;
+    if (hostHeldCount > 0 || clientHeldCount > 0) {
+        diagStore.recordEvent(token, 'srflx_released', {
+            reason,
+            hostHeld: hostHeldCount,
+            clientHeld: clientHeldCount,
+            clientDelayMs: srflxClientDelayMs,
+        });
+    }
+
+    // Release client->host immediately so the host can begin punching right after applying the answer.
+    flushHeldDirection(token, session, trickleToHost);
+
+    if (srflxClientDelayMs > 0 && hostHeldCount > 0) {
+        session.clientReleasePending = true;
+        session.srflxClientDelayTimer = setTimeout(() => {
+            session.srflxClientDelayTimer = null;
+            session.clientReleasePending = false;
+            if (!sessions[token]) return;
+            flushHeldDirection(token, session, trickleToClient);
+            sweepIfConcluded(token, session);
+        }, srflxClientDelayMs);
+        if (typeof session.srflxClientDelayTimer.unref === 'function') {
+            session.srflxClientDelayTimer.unref();
+        }
+        return;
+    }
+
+    flushHeldDirection(token, session, trickleToClient);
+    sweepIfConcluded(token, session);
+}
+
+function tryReleaseSrflx(token, session) {
+    if (session.srflxReleased) return;
+    const hostReady = session.hostHasSrflx || session.hostDoneGathering;
+    const clientReady = session.clientHasSrflx || session.clientDoneGathering;
+    if (session.answerRelayed && hostReady && clientReady) {
+        releaseHeldSrflx(token, session, 'synchronized');
+    }
+}
+
+function armSrflxHoldTimer(token, session) {
+    if (session.srflxHoldTimer || session.srflxReleased) return;
+    session.srflxHoldTimer = setTimeout(() => {
+        session.srflxHoldTimer = null;
+        if (!sessions[token]) return;
+        releaseHeldSrflx(token, session, 'timeout');
+    }, srflxHoldMaxMs);
+    if (typeof session.srflxHoldTimer.unref === 'function') {
+        session.srflxHoldTimer.unref();
+    }
+}
 
 /**
  * The message carries no target - the token alone selects the route - so the
@@ -494,8 +608,10 @@ const relayRoles = {
  * the same socket, both checks pass for it, and the candidate routes back to
  * it - the opcode is what the game side uses to pick the local peer connection.
  *
- * The candidate itself is never parsed. It is the remainder of the buffer, so
- * zero remaining bytes is the end-of-candidates marker, relayed like any other.
+ * The candidate bytes are relayed verbatim. When SYNC_SRFLX_RELEASE is enabled,
+ * srflx candidates (and anything trailing them on the same direction, including
+ * end-of-candidates) are briefly held until the answer is relayed and both peers
+ * have gathered srflx (or finished gathering), then released together.
  */
 function relayCandidate(ws, messageData, direction) {
     const role = relayRoles[direction];
@@ -504,7 +620,7 @@ function relayCandidate(ws, messageData, direction) {
     const token = tokenField.value;
     const candidateData = messageData.slice(tokenField.offset);
 
-    const directionLabel = direction === trickleToClient ? 'host->client' : 'client->host';
+    const directionLabel = role.directionLabel;
     const session = sessions[token];
     if (!session) {
         diagStore.recordEvent(token, 'candidate_dropped', { direction: directionLabel, reason: 'no_live_session', senderPlayerID: ws.playerID });
@@ -528,28 +644,55 @@ function relayCandidate(ws, messageData, direction) {
     responseBuffer.writeInt32LE(session.connectionId, 1);
     candidateData.copy(responseBuffer, 5);
 
-    sendData(playerID[session[role.recipient]], responseBuffer);
-    diagStore.recordEvent(token, 'candidate_relayed', {
-        direction: directionLabel,
-        ...summarizeCandidate(candidateData),
-    });
+    const summary = summarizeCandidate(candidateData);
+    const isEnd = candidateData.length === 0;
+    const isSrflx = !isEnd && summary.type === 'srflx';
 
-    // An empty candidate is end-of-candidates.
-    if (candidateData.length === 0) {
-        session[role.doneGathering] = true;
-        sweepIfConcluded(token, session);
+    if (isSrflx) {
+        session[role.hasSrflx] = true;
     }
+    if (isEnd) {
+        session[role.doneGathering] = true;
+    }
+
+    const holdOnDelayedClient = direction === trickleToClient && session.clientReleasePending;
+    const holdForSync = !session.srflxReleased && (isSrflx || session.heldCandidates[direction].length > 0);
+
+    if (holdOnDelayedClient || holdForSync) {
+        session.heldCandidates[direction].push({ responseBuffer, summary });
+        diagStore.recordEvent(token, 'candidate_held', {
+            direction: directionLabel,
+            ...summary,
+        });
+        if (holdForSync) {
+            armSrflxHoldTimer(token, session);
+            tryReleaseSrflx(token, session);
+        }
+        return;
+    }
+
+    sendRelayedCandidate(token, session, direction, responseBuffer, summary);
+    tryReleaseSrflx(token, session);
+    sweepIfConcluded(token, session);
 }
 
 /**
  * The relay's stand-in for establish-or-fail, which it cannot observe: nothing
  * more will be routed once the answer is through and both peers have sent
- * end-of-candidates. Neither alone is enough. End-of-candidates says only that
- * a peer has no more candidates (RFC 8838 §13) - not that the offer/answer
- * exchange is done - and a peer's marker can reach us ahead of its own answer.
+ * end-of-candidates (and no held candidates remain). Neither alone is enough.
+ * End-of-candidates says only that a peer has no more candidates (RFC 8838 §13)
+ * - not that the offer/answer exchange is done - and a peer's marker can reach
+ * us ahead of its own answer.
  */
 function sweepIfConcluded(token, session) {
-    if (session.answerRelayed && session.hostDoneGathering && session.clientDoneGathering) {
+    if (
+        session.answerRelayed
+        && session.hostDoneGathering
+        && session.clientDoneGathering
+        && !session.clientReleasePending
+        && session.heldCandidates[trickleToClient].length === 0
+        && session.heldCandidates[trickleToHost].length === 0
+    ) {
         sweepSession(token, 'answer relayed and both peers finished gathering');
     }
 }
