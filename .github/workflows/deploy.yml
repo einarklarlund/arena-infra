@@ -140,6 +140,19 @@ jobs:
             wait_for_health signal-server http://127.0.0.1:9001/health
             wait_for_health telemetry-server http://127.0.0.1:3001/health
 
+            # Verify public Nginx routing (catches stale/shadowing site configs and broken CORS preflight)
+            curl -fsS https://einark.duckdns.org/health >/dev/null
+            echo "[deploy] Public Nginx /health verified"
+            TELEM_HEADERS=$(curl -isS -X OPTIONS \
+              -H "Origin: https://einarklarlund.github.io" \
+              -H "Access-Control-Request-Method: POST" \
+              -H "Access-Control-Request-Headers: Content-Type" \
+              https://einark.duckdns.org/telemetry/webrtc)
+            printf '%s\n' "$TELEM_HEADERS" | grep -qi '^HTTP/.* 204'
+            printf '%s\n' "$TELEM_HEADERS" | grep -qi '^access-control-allow-origin: https://einarklarlund\.github\.io'
+            printf '%s\n' "$TELEM_HEADERS" | grep -qi '^access-control-allow-headers: .*content-type'
+            echo "[deploy] Public Nginx /telemetry/webrtc CORS preflight verified"
+
             # Reclaim disk space from superseded images and stale build cache after every deploy
             docker image prune -f
             docker builder prune -f --filter "until=168h" || true
