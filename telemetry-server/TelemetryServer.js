@@ -157,7 +157,7 @@ const server = http.createServer(async (req, res) => {
             if (!result.ok) {
                 return sendJson(res, 400, { error: result.reason });
             }
-            console.log(`[telemetry] Stored WebRTC report ${result.id} (${result.role}).`);
+            console.log(`[telemetry] Stored WebRTC report ${result.id} (${result.role}, ${result.outcome || 'unknown'}).`);
             return sendJson(res, 202, { ok: true, id: result.id });
         } catch (err) {
             return sendJson(res, err.statusCode || 400, { error: err.message });
@@ -185,7 +185,8 @@ const server = http.createServer(async (req, res) => {
         if (auth !== 'ok') return sendJson(res, 401, { error: 'unauthorized' });
 
         const onlyWithReports = url.searchParams.get('all') !== '1';
-        return sendJson(res, 200, { sessions: store.listBundles({ onlyWithReports }) });
+        const outcome = url.searchParams.get('outcome') || null;
+        return sendJson(res, 200, { sessions: store.listBundles({ onlyWithReports, outcome }) });
     }
 
     if (req.method === 'GET' && pathname.startsWith('/internal/webrtc/')) {

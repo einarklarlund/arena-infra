@@ -82,7 +82,9 @@ test('merges server trace, client report, and host report into one rolling file 
                 body: JSON.stringify({
                     sessionToken: token,
                     roomCode: 'XYZ12',
+                    serverVersion: 'abc1234',
                     startedAt: '2026-12-12T20:00:00.000Z',
+                    startedAtMs: 1797105600000,
                     events: [{ t: 0, event: 'session_minted' }, { t: 40, event: 'answer_relayed' }],
                 }),
             });
@@ -115,6 +117,8 @@ test('merges server trace, client report, and host report into one rolling file 
             assert.equal(detailRes.status, 200);
             const bundle = await detailRes.json();
             assert.equal(bundle.roomCode, 'XYZ12');
+            assert.equal(bundle.serverTrace.serverVersion, 'abc1234');
+            assert.equal(bundle.serverTrace.startedAtMs, 1797105600000);
             assert.equal(bundle.serverTrace.events.length, 2);
             assert.equal(bundle.clientReport.requestsSent, 120);
             assert.equal(bundle.hostReport.outcome, 'closed_before_connect');
@@ -149,6 +153,46 @@ test('stores reports even without a sessionToken (e.g. signal server unreachable
             const files = fs.readdirSync(path.join(tmpDir, 'webrtc')).filter((f) => f.endsWith('.json'));
             assert.equal(files.length, 2);
         }, { TELEMETRY_DIR: tmpDir, TELEMETRY_MAX_FILES: '2' });
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('records connected_via_relay reports with likelyReasons and filters by ?outcome=', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'arena-telemetry-relay-'));
+    const adminToken = 'relay-token';
+    try {
+        await withTelemetryServer(async ({ baseUrl }) => {
+            await fetch(`${baseUrl}/telemetry/webrtc`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    sessionToken: 'relaySessionToken12345',
+                    role: 'client',
+                    outcome: 'connected_via_relay',
+                    turnSummary: { localRelayProtocol: 'udp', likelyReasons: ['local_symmetric_nat'] },
+                }),
+            });
+            await fetch(`${baseUrl}/telemetry/webrtc`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    sessionToken: 'failSessionToken123456',
+                    role: 'client',
+                    outcome: 'ice_failed',
+                }),
+            });
+
+            const res = await fetch(`${baseUrl}/internal/webrtc?outcome=connected_via_relay`, {
+                headers: { Authorization: `Bearer ${adminToken}` },
+            });
+            assert.equal(res.status, 200);
+            const { sessions } = await res.json();
+            assert.equal(sessions.length, 1);
+            assert.equal(sessions[0].id, 'relaySessionToken12345');
+            assert.equal(sessions[0].relayUsed, true);
+            assert.deepEqual(sessions[0].relayReasons, ['local_symmetric_nat']);
+        }, { TELEMETRY_DIR: tmpDir, TELEMETRY_ADMIN_TOKEN: adminToken });
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }

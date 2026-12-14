@@ -121,7 +121,9 @@ function createTelemetryStore({
             receivedAt: entry.updatedAt,
             roomCode: trace.roomCode || null,
             connectionId: trace.connectionId !== undefined ? trace.connectionId : null,
+            serverVersion: trace.serverVersion || null,
             startedAt: trace.startedAt || null,
+            startedAtMs: typeof trace.startedAtMs === 'number' ? trace.startedAtMs : null,
             events: Array.isArray(trace.events) ? trace.events : [],
         };
 
@@ -159,8 +161,9 @@ function createTelemetryStore({
         if (role === 'host') entry.hostReport = stamped;
         else entry.clientReport = stamped;
 
+        const outcome = typeof report.outcome === 'string' ? report.outcome : null;
         persist(entry);
-        return { ok: true, id: entry.id, role };
+        return { ok: true, id: entry.id, role, outcome };
     }
 
     function getBundle(id) {
@@ -168,7 +171,7 @@ function createTelemetryStore({
         return sessions.get(id) || loadFromDisk(id);
     }
 
-    function listBundles({ onlyWithReports = true } = {}) {
+    function listBundles({ onlyWithReports = true, outcome = null } = {}) {
         const byId = new Map();
 
         if (webrtcDir && fs.existsSync(webrtcDir)) {
@@ -193,6 +196,15 @@ function createTelemetryStore({
             const hasClient = Boolean(entry.clientReport);
             if (onlyWithReports && !hasHost && !hasClient) continue;
 
+            const hostOutcome = entry.hostReport ? (entry.hostReport.outcome || null) : null;
+            const clientOutcome = entry.clientReport ? (entry.clientReport.outcome || null) : null;
+            if (outcome && hostOutcome !== outcome && clientOutcome !== outcome) continue;
+
+            const hostReasons = entry.hostReport?.turnSummary?.likelyReasons || [];
+            const clientReasons = entry.clientReport?.turnSummary?.likelyReasons || [];
+            const relayReasons = [...new Set([...hostReasons, ...clientReasons])];
+            const relayUsed = hostOutcome === 'connected_via_relay' || clientOutcome === 'connected_via_relay';
+
             out.push({
                 id: entry.id,
                 sessionToken: entry.sessionToken,
@@ -202,8 +214,10 @@ function createTelemetryStore({
                 hasServerTrace: Boolean(entry.serverTrace),
                 hasHostReport: hasHost,
                 hasClientReport: hasClient,
-                hostOutcome: entry.hostReport ? (entry.hostReport.outcome || null) : null,
-                clientOutcome: entry.clientReport ? (entry.clientReport.outcome || null) : null,
+                hostOutcome,
+                clientOutcome,
+                relayUsed,
+                relayReasons,
             });
         }
 
