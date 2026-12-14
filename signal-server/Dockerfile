@@ -16,6 +16,9 @@ RUN npm ci --omit=dev
 # Stage 2: Minimal runtime image (must stay glibc-based slim for uWebSockets.js)
 FROM node:20-slim
 
+ARG GIT_SHA=dev
+ENV SIGNAL_GIT_SHA=${GIT_SHA}
+
 WORKDIR /app
 
 COPY --from=builder /app/node_modules ./node_modules

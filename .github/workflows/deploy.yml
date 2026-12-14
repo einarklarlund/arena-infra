@@ -62,6 +62,8 @@ jobs:
         with:
           context: ./signal-server
           push: true
+          build-args: |
+            GIT_SHA=${{ github.sha }}
           tags: ghcr.io/${{ github.repository }}/signal-server:latest
 
       - name: Build and Push Telemetry Server

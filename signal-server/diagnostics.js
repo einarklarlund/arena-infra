@@ -58,6 +58,7 @@ function summarizeCandidate(candidateBuffer) {
 
 function createTraceForwarder({
     telemetryTraceUrl = null,
+    serverVersion = process.env.SIGNAL_GIT_SHA || 'dev',
     maxTraces = DEFAULT_MAX_TRACES,
     flushDebounceMs = DEFAULT_FLUSH_DEBOUNCE_MS,
 } = {}) {
@@ -70,7 +71,9 @@ function createTraceForwarder({
             sessionToken: trace.sessionToken,
             roomCode: trace.roomCode,
             connectionId: trace.connectionId,
+            serverVersion,
             startedAt: trace.startedAt,
+            startedAtMs: trace.createdAt,
             events: trace.events,
         });
 
