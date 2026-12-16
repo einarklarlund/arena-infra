@@ -26,9 +26,33 @@ function summarizeCandidate(candidateBuffer) {
         return { endOfCandidates: true };
     }
 
-    const line = candidateBuffer.toString('utf-8').trim();
+    let line = candidateBuffer.toString('utf-8').trim();
     if (line.length === 0) {
         return { endOfCandidates: true };
+    }
+
+    // RFC 8838 §10.2: support JSON trickle envelopes `{ candidate, sdpMid, sdpMLineIndex }`
+    // alongside legacy raw candidate strings.
+    let sdpMid = undefined;
+    let sdpMLineIndex = undefined;
+    if (line.startsWith('{')) {
+        try {
+            const parsed = JSON.parse(line);
+            if (parsed && typeof parsed.candidate === 'string') {
+                line = parsed.candidate.trim();
+                if (typeof parsed.sdpMid === 'string') sdpMid = parsed.sdpMid;
+                if (typeof parsed.sdpMLineIndex === 'number') sdpMLineIndex = parsed.sdpMLineIndex;
+            }
+        } catch {
+            // Fall through to raw-line parsing
+        }
+    }
+
+    if (line.length === 0) {
+        const res = { endOfCandidates: true };
+        if (sdpMid !== undefined) res.sdpMid = sdpMid;
+        if (sdpMLineIndex !== undefined) res.sdpMLineIndex = sdpMLineIndex;
+        return res;
     }
 
     // RFC 5245 / 8445: candidate:<foundation> <component> <protocol> <priority> <addr> <port> typ <type> ...
@@ -47,13 +71,16 @@ function summarizeCandidate(candidateBuffer) {
         else family = 'other';
     }
 
-    return {
+    const summary = {
         endOfCandidates: false,
         type,
         protocol,
         family,
         port: Number.isFinite(portNum) ? portNum : null,
     };
+    if (sdpMid !== undefined) summary.sdpMid = sdpMid;
+    if (sdpMLineIndex !== undefined) summary.sdpMLineIndex = sdpMLineIndex;
+    return summary;
 }
 
 function createTraceForwarder({

@@ -22,6 +22,46 @@ const SESSION_CONCLUDED_GRACE_MS = process.env.SESSION_CONCLUDED_GRACE_MS !== un
     ? Math.max(0, parseInt(process.env.SESSION_CONCLUDED_GRACE_MS, 10) || 0)
     : null;
 
+// RFC 8827 / RFC 6455 §10.2: validate browser Origin headers on WebSocket upgrade to prevent
+// Cross-Site WebSocket Hijacking (CSWSH). Non-browser native clients omit Origin and are allowed.
+const DEFAULT_ALLOWED_ORIGINS = [
+    'https://einarklarlund.github.io',
+    'http://localhost:*',
+    'http://127.0.0.1:*',
+    'http://[::1]:*',
+];
+const ALLOWED_ORIGIN_RULES = (
+    process.env.ALLOWED_ORIGINS !== undefined
+        ? process.env.ALLOWED_ORIGINS.split(',')
+        : DEFAULT_ALLOWED_ORIGINS
+).map((entry) => entry.trim().toLowerCase()).filter(Boolean);
+
+function isOriginAllowed(origin) {
+    if (!origin) return true; // Non-browser clients (Unity Standalone / Node) do not send Origin
+    const normalized = origin.trim().toLowerCase();
+    for (const rule of ALLOWED_ORIGIN_RULES) {
+        if (rule === '*') return true;
+        if (rule.endsWith(':*')) {
+            const prefix = rule.slice(0, -1); // e.g. "http://127.0.0.1:"
+            if (normalized.startsWith(prefix) && /^\d+$/.test(normalized.slice(prefix.length))) {
+                return true;
+            }
+            // Also allow default port omitted (e.g. http://localhost matches http://localhost:*)
+            if (normalized === rule.slice(0, -2)) {
+                return true;
+            }
+        } else if (normalized === rule) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// RFC 8826 §4.1: protect hosts from ICE/DTLS peer-connection exhaustion via join floods.
+const MAX_PENDING_SESSIONS_PER_HOST = Math.max(1, parseInt(process.env.MAX_PENDING_SESSIONS_PER_HOST, 10) || 16);
+const MAX_JOIN_ATTEMPTS_PER_WINDOW = Math.max(1, parseInt(process.env.MAX_JOIN_ATTEMPTS_PER_WINDOW, 10) || 20);
+const JOIN_RATE_WINDOW_MS = Math.max(100, parseInt(process.env.JOIN_RATE_WINDOW_MS, 10) || 10_000);
+
 redis.on('error', (err) => {
     console.warn('[ioredis] Waiting for Redis connection...', err.message);
 });
@@ -61,6 +101,8 @@ const receivedAnswerFromClient = 0x05; //client has received the offer, has star
 const ping = 0x07; //simple manual ping
 const trickleToClient = 0x08; //host's candidate for the client of the named session
 const trickleToHost = 0x09; //client's candidate for the host of the named session
+// 0x0A is retired (formerly over-WebSocket diagnostics before HTTPS telemetry). Do not reuse.
+const requestIceRestart = 0x0b; //client->server->host RFC 8445 §9.1.1.1 ICE restart request
 
 
 
@@ -83,6 +125,15 @@ const app = uWS.App().get('/health', (res) => {
             console.log('Upgrade aborted');
         });
 
+        const origin = req.getHeader('origin');
+        if (!isOriginAllowed(origin)) {
+            console.warn(`Rejected WebSocket upgrade from disallowed Origin: ${origin}`);
+            res.writeStatus('403 Forbidden')
+                .writeHeader('content-type', 'text/plain; charset=utf-8')
+                .end('Forbidden origin');
+            return;
+        }
+
         res.upgrade(
             { ip: res.getRemoteAddressAsText() },
             req.getHeader('sec-websocket-key'),
@@ -100,11 +151,12 @@ const app = uWS.App().get('/health', (res) => {
         ws.playerID = newID;
         ws.hostRoomID = -1;
         ws.backpressureQueue = [];
+        ws.joinAttemptTimestamps = [];
 
         if (IdleTimeout > 0) {
             ws.pingInterval = setInterval(() => {
                 sendData(ws, pingBuffer);
-            }, (IdleTimeout * 1000) / 2);
+            }, Math.floor((IdleTimeout * 1000) / 3));
         }
 
         console.log(`Client ${newID} opened connection.`)
@@ -151,13 +203,39 @@ const app = uWS.App().get('/health', (res) => {
                 const joinRoom_RoomID = readLengthPrefixed(messageData, 1).value.toUpperCase();
 
                 if (rooms.hasOwnProperty(joinRoom_RoomID)) {
+                    const hostSocket = rooms[joinRoom_RoomID];
+                    const now = Date.now();
+                    ws.joinAttemptTimestamps = ws.joinAttemptTimestamps.filter((ts) => now - ts < JOIN_RATE_WINDOW_MS);
+
+                    let pendingForHost = 0;
+                    for (const existingToken of Object.keys(sessions)) {
+                        const existing = sessions[existingToken];
+                        if (!existing.established && existing.hostPlayerID === hostSocket.playerID) {
+                            pendingForHost++;
+                        }
+                    }
+
+                    if (ws.joinAttemptTimestamps.length >= MAX_JOIN_ATTEMPTS_PER_WINDOW
+                        || pendingForHost >= MAX_PENDING_SESSIONS_PER_HOST) {
+                        console.warn(
+                            `Rate-limited/capped join attempt to room ${joinRoom_RoomID} from client ${ws.playerID} `
+                            + `(recent=${ws.joinAttemptTimestamps.length}, pendingForHost=${pendingForHost}).`
+                        );
+                        responseBuffer = Buffer.alloc(2);
+                        responseBuffer[0] = joinRoomCallback;
+                        responseBuffer[1] = 0;
+                        sendData(ws, responseBuffer);
+                        break;
+                    }
+                    ws.joinAttemptTimestamps.push(now);
+
                     // MISSING - cleanup any room the rooms that the client was already
                     // hosting and reset hostRoomID ONLY IF not connecting to its own room
 
                     // Mint the signaling session for this attempt. The host assigns
                     // the connection ID later, at offer time.
                     const joinRoom_SessionToken = mintSession(
-                        rooms[joinRoom_RoomID].playerID,
+                        hostSocket.playerID,
                         ws.playerID,
                         joinRoom_RoomID
                     );
@@ -175,7 +253,7 @@ const app = uWS.App().get('/health', (res) => {
                         lengthPrefixed(joinRoom_SessionToken),
                     ]);
 
-                    sendData(playerID[rooms[joinRoom_RoomID].playerID], notifyBuffer);
+                    sendData(playerID[hostSocket.playerID], notifyBuffer);
                 } else {
                     // Prepare failure response for connecting client
                     responseBuffer = Buffer.alloc(2);
@@ -300,6 +378,35 @@ const app = uWS.App().get('/health', (res) => {
             case trickleToHost: // A client's candidate, bound for its session's host
                 relayCandidate(ws, messageData, trickleToHost);
                 break;
+
+            case requestIceRestart: { // Client requests host-initiated RFC 8445 §9.1.1.1 ICE restart
+                const restartToken = readLengthPrefixed(messageData, 1).value;
+                const restartSession = sessions[restartToken];
+                if (!restartSession) {
+                    diagStore.recordEvent(restartToken, 'ice_restart_request_dropped', { reason: 'no_live_session', senderPlayerID: ws.playerID });
+                    console.log(`ICE restart request named no live session (token ${restartToken}) - dropped.`);
+                    break;
+                }
+                if (ws.playerID !== restartSession.clientPlayerID) {
+                    diagStore.recordEvent(restartToken, 'ice_restart_request_dropped', { reason: 'not_client', senderPlayerID: ws.playerID });
+                    console.log(`ICE restart request into session ${restartToken} from player ${ws.playerID}, not its client - dropped.`);
+                    break;
+                }
+                if (restartSession.connectionId === undefined) {
+                    diagStore.recordEvent(restartToken, 'ice_restart_request_dropped', { reason: 'no_connection_id', senderPlayerID: ws.playerID });
+                    console.log(`ICE restart request into session ${restartToken} carries no connection id yet - dropped.`);
+                    break;
+                }
+
+                const restartNotify = Buffer.alloc(1 + 4);
+                restartNotify[0] = requestIceRestart;
+                restartNotify.writeInt32LE(restartSession.connectionId, 1);
+                sendData(playerID[restartSession.hostPlayerID], restartNotify);
+                diagStore.recordEvent(restartToken, 'client_ice_restart_requested', {
+                    connectionId: restartSession.connectionId,
+                });
+                break;
+            }
 
             case ping:
                 break;
