@@ -94,6 +94,35 @@ test('a concluded session stays routable during the grace window for an ICE rest
     }, { env: { SESSION_CONCLUDED_GRACE_MS: '200' } });
 });
 
+test('an established session stays routable past the abandoned TTL for a mid-match ICE restart until a peer disconnects', async () => {
+    await withServer(async (server) => {
+        const { host, client, sessionToken, hostPlayerID, clientPlayerID, connectionId } =
+            await establishOfferedAttempt(server);
+
+        // Initial match join concludes.
+        client.send(buildAnswer(hostPlayerID, sessionToken, 'answer-sdp-1'));
+        await host.next();
+        host.send(buildTrickle(OP.trickleToClient, sessionToken, ''));
+        await client.next();
+        client.send(buildTrickle(OP.trickleToHost, sessionToken, ''));
+        await host.next();
+
+        // Wait longer than SESSION_TTL_MS (abandoned TTL) — peers are still connected in a match.
+        await delay(650);
+        assert.equal(liveSessionCount(server), 1, 'Active match session must remain routable for mid-match ICE restart');
+
+        // Mid-match ICE restart succeeds on the same sessionToken.
+        host.send(buildOffer(clientPlayerID, connectionId, sessionToken, 'mid-match-restart-offer'));
+        assert.equal(parseOfferToClient(await client.next()).sdp, 'mid-match-restart-offer');
+        client.send(buildAnswer(hostPlayerID, sessionToken, 'mid-match-restart-answer'));
+        assert.equal(parseAnswerToHost(await host.next()).sdp, 'mid-match-restart-answer');
+
+        // Once the client disconnects, the session is swept immediately.
+        await client.closeAndSettle();
+        assert.equal(liveSessionCount(server), 0);
+    }, { env: { SESSION_TTL_MS: '400' } });
+});
+
 test('relaying the answer never sweeps the session - candidates still flow after it', async () => {
     await withServer(async (server) => {
         const { host, client, sessionToken, hostPlayerID } = await establishOfferedAttempt(server);

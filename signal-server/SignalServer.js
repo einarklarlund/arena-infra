@@ -14,12 +14,13 @@ const redis = new Redis(redisUrl);
 // developer's own, consistent with REDIS_URL / ENABLE_CORS.
 const listenPort = parseInt(process.env.SIGNAL_PORT, 10) || 9001;
 
-// Keep a concluded signaling session routable briefly after initial gathering finishes
-// so the host can initiate an RFC 8445 §9.1.1.1 ICE restart (new offer/answer/trickle)
-// on the same session token if connectivity checks stall or fail.
+// Once a session concludes (answer relayed + both peers finished gathering), keep it
+// routable for the lifetime of the match so the host can trigger an RFC 8445 §9.1.1.1
+// ICE restart at any time until either peer disconnects. Setting SESSION_CONCLUDED_GRACE_MS
+// explicitly (e.g. in tests) caps the post-conclude lifetime to that grace window.
 const SESSION_CONCLUDED_GRACE_MS = process.env.SESSION_CONCLUDED_GRACE_MS !== undefined
     ? Math.max(0, parseInt(process.env.SESSION_CONCLUDED_GRACE_MS, 10) || 0)
-    : 60 * 1000;
+    : null;
 
 redis.on('error', (err) => {
     console.warn('[ioredis] Waiting for Redis connection...', err.message);
@@ -427,6 +428,17 @@ function generateSessionToken() {
 
 /** Record one peer-connection attempt and return the token that names it. */
 function mintSession(hostPlayerID, clientPlayerID, roomCode = null) {
+    // If this client previously finished a match with this host on the same WebSocket
+    // and is now starting a fresh join attempt, retire the old established session.
+    for (const existingToken of Object.keys(sessions)) {
+        const existing = sessions[existingToken];
+        if (existing.established
+            && existing.hostPlayerID === hostPlayerID
+            && existing.clientPlayerID === clientPlayerID) {
+            sweepSession(existingToken, 'superseded by new join attempt');
+        }
+    }
+
     const token = generateSessionToken();
 
     sessions[token] = {
@@ -435,6 +447,7 @@ function mintSession(hostPlayerID, clientPlayerID, roomCode = null) {
         connectionId: undefined, // the host assigns it, at offer time
         createdAt: Date.now(),
         offerCount: 0,
+        established: false,
         answerRelayed: false,
         hostDoneGathering: false,
         clientDoneGathering: false,
@@ -484,7 +497,10 @@ const SESSION_SWEEP_INTERVAL_MS = Math.max(100, Math.floor(SESSION_TTL_MS / 4));
 setInterval(() => {
     const expiredBefore = Date.now() - SESSION_TTL_MS;
     for (const token of Object.keys(sessions)) {
-        if (sessions[token].createdAt <= expiredBefore) {
+        const session = sessions[token];
+        // Established match sessions stay routable until a peer disconnects so mid-match
+        // RFC 8445 ICE restarts succeed; only unconcluded abandoned attempts time out here.
+        if (!session.established && session.createdAt <= expiredBefore) {
             sweepSession(token, 'expired');
         }
     }
@@ -577,6 +593,12 @@ function relayCandidate(ws, messageData, direction) {
  */
 function sweepIfConcluded(token, session) {
     if (!session.answerRelayed || !session.hostDoneGathering || !session.clientDoneGathering) {
+        return;
+    }
+
+    session.established = true;
+
+    if (SESSION_CONCLUDED_GRACE_MS === null) {
         return;
     }
 
